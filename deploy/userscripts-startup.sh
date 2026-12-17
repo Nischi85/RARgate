@@ -100,6 +100,11 @@ setup_core_dumps
 clean_shutdown_flags
 echo ""
 
+# Log rotation: /etc is rebuilt at every boot, so (re)install the rule each start.
+if [ -f "$BIN_DIR/rargate.logrotate" ]; then
+    install -m 0644 "$BIN_DIR/rargate.logrotate" /etc/logrotate.d/rargate
+fi
+
 ### --- Step 1: Mount Overlay ---
 echo "[1/4] Mounting overlay filesystem..."
 echo "      Lower (RO): $LOWER"

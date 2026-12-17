@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Deploy: `deploy/rargate.logrotate`, installed to `/etc/logrotate.d/rargate` by
+  `userscripts-startup.sh` on every start (size 10M, 5 compressed copies,
+  copytruncate so the running writers are undisturbed).
+- Example config: `fuse_options.permissions` is now `775` instead of `777`, which
+  also silences the world-write warning at startup.
+
 ## v1.5.0
 
 - SFV validation: new optional `sfv_validation.verify_rar_without_sfv` (default off). In

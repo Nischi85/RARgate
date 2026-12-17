@@ -1,0 +1,21 @@
+# rargate / rar2fs log rotation. userscripts-startup.sh installs this as
+# /etc/logrotate.d/rargate on every start (on unRAID /etc is rebuilt at boot).
+# Adjust the paths to match logging.* and sfv_validation.log_file in config.yaml.
+#
+# copytruncate: rargate's stdout is redirected with >> and its other logs are
+# opened in append mode, so writers keep their descriptors and continue at the
+# start of the truncated file.
+/var/log/rargate.log
+/var/log/rargate-sfv-failures.log
+/mnt/cache/rargate/rar2fs.log
+/mnt/cache/rargate/rar2fs-resources.log
+{
+    size 10M
+    rotate 5
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su root root
+}

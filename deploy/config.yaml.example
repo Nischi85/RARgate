@@ -115,7 +115,7 @@ fuse_options:
   default_permissions: false    # Use kernel permission checks (leave off — rargate enforces its own)
   ro: false                     # Mount read-only — overrides read_only above when true
   nonempty: false               # Allow mounting over a non-empty directory (rarely needed)
-  permissions: "777"            # File/dir permissions (octal string or decimal)
+  permissions: "775"            # File/dir permissions (octal string or decimal); 775 = owner+group write, no world-write
   attr_timeout: 600             # Kernel cache for file attributes (seconds)
   entry_timeout: 600            # Kernel cache for directory entries (seconds)
 
