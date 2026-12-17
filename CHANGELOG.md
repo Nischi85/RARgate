@@ -1,7 +1,25 @@
 # Changelog
 
-## Unreleased
+## v1.5.0
 
+- SFV validation: new optional `sfv_validation.verify_rar_without_sfv` (default off). In
+  strict mode a release with no `.sfv` is otherwise hidden forever; with this on it is
+  shown when its RAR volume set is complete — volumes numbered without gaps (`.rar`,
+  `.r00`… or `.partN.rar`) and the last one marked as the final volume in its own RAR4
+  or RAR5 headers. Only headers are read. Like the SFV check, this proves every volume
+  is present, not that the data's CRCs match.
+- Overlay refresh: the last-resort VFS cache drop is rate-limited to one every 2 seconds
+  across all directories (a season landing at once used to trigger ~40 in one second),
+  and no longer runs a system-wide `sync` first — `drop_caches` never discards dirty
+  data, so the sync only cost time.
+- Dependencies: fuser 0.15 → 0.20 (FUSE ops now run through `&self`, with the inode and
+  open-file tables behind their own locks; reads no longer hold a lock during the rar2fs
+  read). fuser is now built without libfuse and mounts through `fusermount3`, which also
+  drops RUSTSEC-2021-0154. `allow_other`/`allow_root` map onto fuser's session ACL.
+  lru 0.12 → 0.19 (RUSTSEC-2026-0002, -0253), nix 0.31, reqwest 0.13, signal-hook 0.4,
+  serde_yaml → serde_yaml_ng (serde_yaml is deprecated); thiserror removed (unused);
+  `cargo update` for the rest (rustls, tokio, serde_json, bytes, time and others with
+  advisories).
 - Write protection: files listed in an SFV that starts with a UTF-8 BOM are now all
   protected. The first entry of such an SFV was previously read as a different name and
   left writable.

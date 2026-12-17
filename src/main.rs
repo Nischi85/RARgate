@@ -41,6 +41,7 @@ mod jellyfin_notifier;
 mod plex_notifier;
 mod arr_notifier;
 mod sfv;
+mod rar_volumes;
 mod utils;
 
 use config::Config;
@@ -425,6 +426,7 @@ async fn main() -> Result<()> {
         move || {
             // Build mount options from config - ALL options from config only
             let mut options = vec![];
+            let mut acl = fuser::SessionACL::Owner;
 
             // Add options from config (no hardcoded defaults)
             if let Some(ref fuse_opts) = fuse_options {
@@ -438,14 +440,12 @@ async fn main() -> Result<()> {
                     options.push(fuser::MountOption::AutoUnmount);
                 }
 
-                // AllowOther
+                // Who may use the mount (fuser 0.20 moved allow_other/allow_root
+                // from mount options into the session ACL). allow_other wins.
                 if fuse_opts.allow_other.unwrap_or(false) {
-                    options.push(fuser::MountOption::AllowOther);
-                }
-
-                // AllowRoot
-                if fuse_opts.allow_root.unwrap_or(false) {
-                    options.push(fuser::MountOption::AllowRoot);
+                    acl = fuser::SessionACL::All;
+                } else if fuse_opts.allow_root.unwrap_or(false) {
+                    acl = fuser::SessionACL::RootAndOwner;
                 }
 
                 // DefaultPermissions
@@ -473,7 +473,10 @@ async fn main() -> Result<()> {
                 }
             }
 
-            fuser::mount2(fs, &mountpoint, &options)
+            let mut mount_config = fuser::Config::default();
+            mount_config.mount_options = options;
+            mount_config.acl = acl;
+            fuser::mount(fs, &mountpoint, &mount_config)
         }
     });
     

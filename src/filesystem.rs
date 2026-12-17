@@ -10,7 +10,11 @@
 //! handle returned by `RarGateFs::new` (driven by SIGHUP in `main.rs`).
 
 use anyhow::Result;
-use fuser::{Filesystem, Request, ReplyAttr, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyCreate, ReplyOpen, ReplyWrite, FileAttr, FileType};
+use fuser::{
+    BsdFileFlags, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags, Generation, INodeNo,
+    LockOwner, OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory,
+    ReplyEmpty, ReplyEntry, ReplyOpen, ReplyWrite, Request, WriteFlags,
+};
 use lru::LruCache;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -19,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH, Instant};
 use tracing::{debug, info, warn};
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::backend::RarFsLimiter;
 use crate::config::Config;
@@ -62,21 +66,40 @@ pub struct RarGateFs {
     backend_path: PathBuf,
     source_path: PathBuf,  // Original source path to detect RAR content
     filter_engine: FilterEngine,
-    inode_map: LruCache<u64, PathBuf>,
-    path_to_inode: HashMap<PathBuf, u64>,  // Reverse map for O(1) lookups
-    next_inode: u64,
+    /// Inode <-> path tables. fuser 0.20 calls every op through `&self`, so the
+    /// mutable state lives behind its own lock.
+    inodes: Mutex<InodeTable>,
     default_permissions: u16,  // Default permissions for files/dirs (e.g., 0o777)
     attr_timeout: Duration,     // FUSE attribute cache timeout
     entry_timeout: Duration,    // FUSE entry cache timeout
-    /// Counter for LRU evictions (for monitoring)
-    eviction_count: u64,
     /// Open file handles. Holding `std::fs::File` here keeps rar2fs's underlying fd
     /// alive across many `read()` calls — without this, every FUSE read would
     /// re-open the backend file, which destabilises rar2fs under burst load.
-    open_files: HashMap<u64, std::fs::File>,
-    next_fh: u64,
+    handles: Mutex<HandleTable>,
     /// Caps concurrent rar2fs directory walks shared with the FilterEngine.
     rar2fs_limiter: Arc<RarFsLimiter>,
+}
+
+struct InodeTable {
+    map: LruCache<u64, PathBuf>,
+    path_to_inode: HashMap<PathBuf, u64>,  // Reverse map for O(1) lookups
+    next_inode: u64,
+    /// Counter for LRU evictions (for monitoring)
+    eviction_count: u64,
+}
+
+struct HandleTable {
+    /// `Arc` so a read can clone the handle and drop the lock before the
+    /// (possibly slow) rar2fs read.
+    open_files: HashMap<u64, Arc<std::fs::File>>,
+    next_fh: u64,
+}
+
+/// Lock a table, recovering it if a previous holder panicked: the tables stay
+/// consistent between statements, so a poisoned lock is safe to reuse, and one
+/// panicking FUSE op must not take every later op down with it.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl RarGateFs {
@@ -120,15 +143,11 @@ impl RarGateFs {
             backend_path,
             source_path,
             filter_engine,
-            inode_map,
-            path_to_inode,
-            next_inode: 2,
+            inodes: Mutex::new(InodeTable { map: inode_map, path_to_inode, next_inode: 2, eviction_count: 0 }),
             default_permissions,
             attr_timeout,
             entry_timeout,
-            eviction_count: 0,
-            open_files: HashMap::new(),
-            next_fh: 1,
+            handles: Mutex::new(HandleTable { open_files: HashMap::new(), next_fh: 1 }),
             rar2fs_limiter,
         }, reload_handle))
     }
@@ -183,7 +202,7 @@ impl RarGateFs {
     /// Use `perm_override` to set specific permissions (e.g., from mkdir mode), or None for defaults.
     fn build_file_attr(&self, ino: u64, metadata: &std::fs::Metadata, kind: FileType, perm_override: Option<u16>) -> FileAttr {
         FileAttr {
-            ino,
+            ino: INodeNo(ino),
             size: metadata.len(),
             blocks: metadata.len().div_ceil(STAT_BLOCK_SIZE),
             atime: metadata.accessed().unwrap_or(UNIX_EPOCH),
@@ -201,62 +220,63 @@ impl RarGateFs {
         }
     }
 
-    fn get_path_from_inode(&self, ino: u64) -> Option<&PathBuf> {
-        // Use peek() to avoid updating LRU order (allows &self instead of &mut self)
-        self.inode_map.peek(&ino)
+    fn get_path_from_inode(&self, ino: u64) -> Option<PathBuf> {
+        // peek() leaves the LRU order alone: a lookup by inode isn't a "use".
+        lock(&self.inodes).map.peek(&ino).cloned()
     }
 
-    fn get_or_create_inode(&mut self, path: PathBuf) -> u64 {
+    fn get_or_create_inode(&self, path: PathBuf) -> u64 {
+        let mut t = lock(&self.inodes);
         // O(1) lookup using reverse map instead of O(n) linear search
-        if let Some(&ino) = self.path_to_inode.get(&path) {
+        if let Some(&ino) = t.path_to_inode.get(&path) {
             // Touch the entry in LRU to mark it as recently used
-            let _ = self.inode_map.get(&ino);
+            let _ = t.map.get(&ino);
             return ino;
         }
 
-        let ino = self.next_inode;
-        self.next_inode += 1;
+        let ino = t.next_inode;
+        t.next_inode += 1;
 
         // Insert into LRU cache and handle potential eviction
-        if let Some((evicted_ino, evicted_path)) = self.inode_map.push(ino, path.clone()) {
+        if let Some((evicted_ino, evicted_path)) = t.map.push(ino, path.clone()) {
             // Clean up the reverse map entry for the evicted item
-            self.path_to_inode.remove(&evicted_path);
-            self.eviction_count += 1;
+            t.path_to_inode.remove(&evicted_path);
+            t.eviction_count += 1;
 
             // Log eviction periodically (every 1000 evictions)
-            if self.eviction_count.is_multiple_of(1000) {
+            if t.eviction_count.is_multiple_of(1000) {
                 debug!("Inode LRU cache eviction: {} evictions so far (latest: ino={} path={})",
-                       self.eviction_count, evicted_ino, evicted_path.display());
+                       t.eviction_count, evicted_ino, evicted_path.display());
             }
         }
 
-        self.path_to_inode.insert(path, ino);
+        t.path_to_inode.insert(path, ino);
         ino
     }
 
     /// Check if deletion is allowed for a file/directory.
     /// Returns Ok(source_path) if allowed, Err(errno) if blocked.
-    fn check_delete_allowed(&self, parent: u64, name: &OsStr) -> Result<PathBuf, i32> {
+    fn check_delete_allowed(&self, parent: u64, name: &OsStr) -> Result<PathBuf, Errno> {
         if self.filter_engine.read_only_enabled() {
             warn!("Blocked deletion (read_only enabled): {:?}", name);
-            return Err(libc::EROFS);
+            return Err(Errno::EROFS);
         }
 
         if self.filter_engine.no_delete_enabled() {
             warn!("Blocked deletion (no_delete enabled): {:?}", name);
-            return Err(libc::EPERM);
+            return Err(Errno::EPERM);
         }
 
         let parent_path = match self.get_path_from_inode(parent) {
             Some(path) => path.clone(),
-            None => return Err(libc::ENOENT),
+            None => return Err(Errno::ENOENT),
         };
 
         let child_path = parent_path.join(name);
 
         if self.is_extracted_media(&child_path) {
             warn!("Blocked deletion of RAR-extracted media: {:?}", child_path);
-            return Err(libc::EROFS);
+            return Err(Errno::EROFS);
         }
 
         Ok(self.source_path(&child_path))
@@ -345,13 +365,14 @@ impl RarGateFs {
 }
 
 impl Filesystem for RarGateFs {
-    fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
+    fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let parent = parent.0;
         debug!("lookup: parent={}, name={:?}", parent, name);
         
         let parent_path = match self.get_path_from_inode(parent) {
             Some(path) => path.clone(),
             None => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -364,7 +385,7 @@ impl Filesystem for RarGateFs {
 
         // Check if file should be shown based on filters
         if !self.filter_engine.should_show_file(&parent_backend_path, &name_str) {
-            reply.error(libc::ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         }
 
@@ -372,7 +393,7 @@ impl Filesystem for RarGateFs {
         // into them (a readdir/stat inside would make rar2fs parse partial volumes and
         // SIGSEGV). Decided from the source `.sfv`, never the backend.
         if self.source_set_incomplete(&child_path) {
-            reply.error(libc::ENOENT);
+            reply.error(Errno::ENOENT);
             return;
         }
 
@@ -389,19 +410,20 @@ impl Filesystem for RarGateFs {
                     FileType::RegularFile
                 };
                 let attr = self.build_file_attr(ino, &metadata, file_type, None);
-                reply.entry(&self.entry_timeout, &attr, 0);
+                reply.entry(&self.entry_timeout, &attr, Generation(0));
             }
-            Err(_) => reply.error(libc::ENOENT),
+            Err(_) => reply.error(Errno::ENOENT),
         }
     }
     
-    fn getattr(&mut self, _req: &Request, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+    fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
+        let ino = ino.0;
         debug!("getattr: ino={}", ino);
         
         let path = match self.get_path_from_inode(ino) {
             Some(path) => path.clone(),
             None => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -423,7 +445,7 @@ impl Filesystem for RarGateFs {
                     let attr = self.build_file_attr(ino, &metadata, file_type, None);
                     reply.attr(&self.attr_timeout, &attr);
                 }
-                Err(_) => reply.error(libc::ENOENT),
+                Err(_) => reply.error(Errno::ENOENT),
             }
             return;
         }
@@ -442,7 +464,7 @@ impl Filesystem for RarGateFs {
                 let attr = self.build_file_attr(ino, &metadata, file_type, None);
                 reply.attr(&self.attr_timeout, &attr);
             }
-            Err(_) => reply.error(libc::ENOENT),
+            Err(_) => reply.error(Errno::ENOENT),
         }
     }
 
@@ -456,14 +478,15 @@ impl Filesystem for RarGateFs {
     //      inodes for paths we haven't seen before.
     // Each phase records an `Instant`; the trailing `if total_time > 1s` block emits
     // a per-phase timing breakdown so slow listings can be triaged from logs alone.
-    fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
+    fn readdir(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, mut reply: ReplyDirectory) {
+        let ino = ino.0;
         let start_time = Instant::now();
         debug!("readdir: ino={}, offset={}", ino, offset);
 
         let path = match self.get_path_from_inode(ino) {
             Some(path) => path.clone(),
             None => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -495,7 +518,7 @@ impl Filesystem for RarGateFs {
             let entries = match std::fs::read_dir(&backend_path) {
                 Ok(entries) => entries,
                 Err(_) => {
-                    reply.error(libc::ENOENT);
+                    reply.error(Errno::ENOENT);
                     return;
                 }
             };
@@ -575,7 +598,7 @@ impl Filesystem for RarGateFs {
         // Skip entries up to and including the offset (already returned)
         for (i, (ino, file_type, name)) in dir_entries.iter().enumerate().skip(offset as usize) {
             // Use i+1 as the next offset (standard FUSE pattern)
-            if reply.add(*ino, (i + 1) as i64, *file_type, name) {
+            if reply.add(INodeNo(*ino), (i + 1) as u64, *file_type, name) {
                 // Buffer full, entry was NOT added
                 break;
             }
@@ -611,13 +634,14 @@ impl Filesystem for RarGateFs {
         }
     }
     
-    fn open(&mut self, _req: &Request, ino: u64, _flags: i32, reply: ReplyOpen) {
+    fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
+        let ino = ino.0;
         debug!("open: ino={}", ino);
 
         let path = match self.get_path_from_inode(ino) {
             Some(path) => path.clone(),
             None => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -626,23 +650,30 @@ impl Filesystem for RarGateFs {
 
         match std::fs::File::open(&backend_path) {
             Ok(file) => {
-                let fh = self.next_fh;
-                self.next_fh = self.next_fh.wrapping_add(1);
-                if self.next_fh == 0 { self.next_fh = 1; }  // skip 0 — reserved/sentinel
-                self.open_files.insert(fh, file);
-                reply.opened(fh, 0);
+                let fh = {
+                    let mut h = lock(&self.handles);
+                    let fh = h.next_fh;
+                    h.next_fh = h.next_fh.wrapping_add(1);
+                    if h.next_fh == 0 { h.next_fh = 1; }  // skip 0 — reserved/sentinel
+                    h.open_files.insert(fh, Arc::new(file));
+                    fh
+                };
+                reply.opened(FileHandle(fh), FopenFlags::empty());
             }
-            Err(_) => reply.error(libc::ENOENT),
+            Err(_) => reply.error(Errno::ENOENT),
         }
     }
 
-    fn read(&mut self, _req: &Request, ino: u64, fh: u64, offset: i64, size: u32, _flags: i32, _lock: Option<u64>, reply: ReplyData) {
+    fn read(&self, _req: &Request, ino: INodeNo, fh: FileHandle, offset: u64, size: u32, _flags: OpenFlags, _lock: Option<LockOwner>, reply: ReplyData) {
+        let (ino, fh) = (ino.0, fh.0);
         debug!("read: ino={}, fh={}, offset={}, size={}", ino, fh, offset, size);
 
         use std::io::{Read, Seek, SeekFrom};
         use std::os::unix::fs::FileExt;
 
-        let file = match self.open_files.get(&fh) {
+        // Clone the handle out so the table lock isn't held across the rar2fs read.
+        let cached = lock(&self.handles).open_files.get(&fh).cloned();
+        let file = match cached {
             Some(f) => f,
             None => {
                 // Fallback: kernel cached read after our restart, or a caller that
@@ -653,22 +684,22 @@ impl Filesystem for RarGateFs {
                        open/close pressure again.", fh, ino, offset);
                 let path = match self.get_path_from_inode(ino) {
                     Some(path) => path.clone(),
-                    None => { reply.error(libc::ENOENT); return; }
+                    None => { reply.error(Errno::ENOENT); return; }
                 };
                 let backend_path = self.backend_path(&path);
                 match std::fs::File::open(&backend_path) {
                     Ok(mut f) => {
-                        if f.seek(SeekFrom::Start(offset as u64)).is_err() {
-                            reply.error(libc::EIO);
+                        if f.seek(SeekFrom::Start(offset)).is_err() {
+                            reply.error(Errno::EIO);
                             return;
                         }
                         let mut buffer = vec![0u8; size as usize];
                         match f.read(&mut buffer) {
                             Ok(n) => { buffer.truncate(n); reply.data(&buffer); }
-                            Err(_) => reply.error(libc::EIO),
+                            Err(_) => reply.error(Errno::EIO),
                         }
                     }
-                    Err(_) => reply.error(libc::ENOENT),
+                    Err(_) => reply.error(Errno::ENOENT),
                 }
                 return;
             }
@@ -678,59 +709,65 @@ impl Filesystem for RarGateFs {
         // FUSE reads can arrive out of order from multiple concurrent readers
         // sharing one file handle.
         let mut buffer = vec![0u8; size as usize];
-        match file.read_at(&mut buffer, offset as u64) {
+        match file.read_at(&mut buffer, offset) {
             Ok(bytes_read) => {
                 buffer.truncate(bytes_read);
                 reply.data(&buffer);
             }
-            Err(_) => reply.error(libc::EIO),
+            Err(_) => reply.error(Errno::EIO),
         }
     }
 
-    fn release(&mut self, _req: &Request, _ino: u64, fh: u64, _flags: i32, _lock_owner: Option<u64>, _flush: bool, reply: ReplyEmpty) {
+    fn release(&self, _req: &Request, _ino: INodeNo, fh: FileHandle, _flags: OpenFlags, _lock_owner: Option<LockOwner>, _flush: bool, reply: ReplyEmpty) {
+        let fh = fh.0;
         debug!("release: fh={}", fh);
-        self.open_files.remove(&fh);
+        let mut h = lock(&self.handles);
+        h.open_files.remove(&fh);
         // HashMap retains its bucket allocation across removals — peak open-file count
         // sticks as the steady-state memory until we explicitly shrink. When the map
         // fully drains, reclaim the buckets so a one-time burst (e.g. a scanner that
         // briefly opened thousands of files) doesn't leave permanent overhead.
-        if self.open_files.is_empty() && self.open_files.capacity() > 64 {
-            self.open_files.shrink_to_fit();
+        if h.open_files.is_empty() && h.open_files.capacity() > 64 {
+            h.open_files.shrink_to_fit();
         }
+        drop(h);
         reply.ok();
     }
 
-    fn unlink(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: fuser::ReplyEmpty) {
+    fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
+        let parent = parent.0;
         match self.check_delete_allowed(parent, name) {
             Ok(source_path) => {
                 match std::fs::remove_file(&source_path) {
                     Ok(_) => reply.ok(),
-                    Err(_) => reply.error(libc::EIO),
+                    Err(_) => reply.error(Errno::EIO),
                 }
             }
             Err(errno) => reply.error(errno),
         }
     }
 
-    fn rmdir(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: fuser::ReplyEmpty) {
+    fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
+        let parent = parent.0;
         match self.check_delete_allowed(parent, name) {
             Ok(source_path) => {
                 match std::fs::remove_dir(&source_path) {
                     Ok(_) => reply.ok(),
-                    Err(_) => reply.error(libc::EIO),
+                    Err(_) => reply.error(Errno::EIO),
                 }
             }
             Err(errno) => reply.error(errno),
         }
     }
 
-    fn readlink(&mut self, _req: &Request, ino: u64, reply: fuser::ReplyData) {
+    fn readlink(&self, _req: &Request, ino: INodeNo, reply: fuser::ReplyData) {
+        let ino = ino.0;
         debug!("readlink: ino={}", ino);
 
         let path = match self.get_path_from_inode(ino) {
             Some(path) => path.clone(),
             None => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -741,17 +778,18 @@ impl Filesystem for RarGateFs {
             Ok(target) => {
                 reply.data(target.to_string_lossy().as_bytes());
             }
-            Err(_) => reply.error(libc::ENOENT),
+            Err(_) => reply.error(Errno::ENOENT),
         }
     }
 
-    fn statfs(&mut self, _req: &Request, ino: u64, reply: fuser::ReplyStatfs) {
+    fn statfs(&self, _req: &Request, ino: INodeNo, reply: fuser::ReplyStatfs) {
+        let ino = ino.0;
         debug!("statfs: ino={}", ino);
 
         let path = match self.get_path_from_inode(ino) {
             Some(path) => path.clone(),
             None => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -771,24 +809,25 @@ impl Filesystem for RarGateFs {
                     stat.fragment_size() as u32,
                 );
             }
-            Err(_) => reply.error(libc::EIO),
+            Err(_) => reply.error(Errno::EIO),
         }
     }
 
-    fn mkdir(&mut self, _req: &Request, parent: u64, name: &OsStr, mode: u32, _umask: u32, reply: fuser::ReplyEntry) {
+    fn mkdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, _owner: Owner, reply: fuser::ReplyEntry) {
+        let parent = parent.0;
         debug!("mkdir: parent={}, name={:?}, mode={:o}", parent, name, mode);
 
         // Check global read_only mode
         if self.filter_engine.read_only_enabled() {
             warn!("Blocked mkdir (read_only enabled): {:?}", name);
-            reply.error(libc::EROFS);
+            reply.error(Errno::EROFS);
             return;
         }
 
         let parent_path = match self.get_path_from_inode(parent) {
             Some(path) => path.clone(),
             None => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -816,32 +855,33 @@ impl Filesystem for RarGateFs {
                     Ok(metadata) => {
                         let ino = self.get_or_create_inode(dir_path);
                         let attr = self.build_file_attr(ino, &metadata, FileType::Directory, Some((mode & 0o7777) as u16));
-                        reply.entry(&self.entry_timeout, &attr, 0);
+                        reply.entry(&self.entry_timeout, &attr, Generation(0));
                     }
-                    Err(_) => reply.error(libc::EIO),
+                    Err(_) => reply.error(Errno::EIO),
                 }
             }
             Err(e) => {
                 warn!("mkdir failed: {:?}", e);
-                reply.error(libc::EIO);
+                reply.error(Errno::EIO);
             }
         }
     }
 
-    fn mknod(&mut self, _req: &Request, parent: u64, name: &OsStr, mode: u32, _umask: u32, _rdev: u32, reply: fuser::ReplyEntry) {
+    fn mknod(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, _rdev: u32, _owner: Owner, reply: fuser::ReplyEntry) {
+        let parent = parent.0;
         debug!("mknod: parent={}, name={:?}, mode={:o}", parent, name, mode);
 
         // Check global read_only mode
         if self.filter_engine.read_only_enabled() {
             warn!("Blocked mknod (read_only enabled): {:?}", name);
-            reply.error(libc::EROFS);
+            reply.error(Errno::EROFS);
             return;
         }
 
         let parent_path = match self.get_path_from_inode(parent) {
             Some(path) => path.clone(),
             None => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -869,32 +909,33 @@ impl Filesystem for RarGateFs {
                     Ok(metadata) => {
                         let ino = self.get_or_create_inode(file_path);
                         let attr = self.build_file_attr(ino, &metadata, FileType::RegularFile, Some((mode & 0o7777) as u16));
-                        reply.entry(&self.entry_timeout, &attr, 0);
+                        reply.entry(&self.entry_timeout, &attr, Generation(0));
                     }
-                    Err(_) => reply.error(libc::EIO),
+                    Err(_) => reply.error(Errno::EIO),
                 }
             }
             Err(e) => {
                 warn!("mknod failed: {:?}", e);
-                reply.error(libc::EIO);
+                reply.error(Errno::EIO);
             }
         }
     }
 
-    fn create(&mut self, _req: &Request, parent: u64, name: &OsStr, mode: u32, _umask: u32, _flags: i32, reply: ReplyCreate) {
+    fn create(&self, _req: &Request, parent: INodeNo, name: &OsStr, mode: u32, _umask: u32, _flags: i32, _kill_suid_gid: bool, _owner: Owner, reply: ReplyCreate) {
+        let parent = parent.0;
         debug!("create: parent={}, name={:?}, mode={:o}", parent, name, mode);
 
         // Check global read_only mode
         if self.filter_engine.read_only_enabled() {
             warn!("Blocked create (read_only enabled): {:?}", name);
-            reply.error(libc::EROFS);
+            reply.error(Errno::EROFS);
             return;
         }
 
         let parent_path = match self.get_path_from_inode(parent) {
             Some(path) => path.clone(),
             None => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -922,32 +963,33 @@ impl Filesystem for RarGateFs {
                     Ok(metadata) => {
                         let ino = self.get_or_create_inode(file_path);
                         let attr = self.build_file_attr(ino, &metadata, FileType::RegularFile, Some((mode & 0o7777) as u16));
-                        reply.created(&self.entry_timeout, &attr, 0, 0, 0);
+                        reply.created(&self.entry_timeout, &attr, Generation(0), FileHandle(0), FopenFlags::empty());
                     }
-                    Err(_) => reply.error(libc::EIO),
+                    Err(_) => reply.error(Errno::EIO),
                 }
             }
             Err(e) => {
                 warn!("create failed: {:?}", e);
-                reply.error(libc::EIO);
+                reply.error(Errno::EIO);
             }
         }
     }
 
-    fn write(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, data: &[u8], _write_flags: u32, _flags: i32, _lock: Option<u64>, reply: ReplyWrite) {
+    fn write(&self, _req: &Request, ino: INodeNo, _fh: FileHandle, offset: u64, data: &[u8], _write_flags: WriteFlags, _flags: OpenFlags, _lock: Option<LockOwner>, reply: ReplyWrite) {
+        let ino = ino.0;
         debug!("write: ino={}, offset={}, size={}", ino, offset, data.len());
 
         // Check global read_only mode
         if self.filter_engine.read_only_enabled() {
             warn!("Blocked write (read_only enabled): ino={}", ino);
-            reply.error(libc::EROFS);
+            reply.error(Errno::EROFS);
             return;
         }
 
         let path = match self.get_path_from_inode(ino) {
             Some(path) => path.clone(),
             None => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -955,7 +997,7 @@ impl Filesystem for RarGateFs {
         // Check if this is protected content (extracted media or SFV-listed release file)
         if self.is_write_protected(&path) {
             warn!("Blocked write to protected file: {:?}", path);
-            reply.error(libc::EROFS);
+            reply.error(Errno::EROFS);
             return;
         }
 
@@ -965,8 +1007,8 @@ impl Filesystem for RarGateFs {
             Ok(mut file) => {
                 use std::io::{Seek, SeekFrom, Write};
 
-                if file.seek(SeekFrom::Start(offset as u64)).is_err() {
-                    reply.error(libc::EIO);
+                if file.seek(SeekFrom::Start(offset)).is_err() {
+                    reply.error(Errno::EIO);
                     return;
                 }
 
@@ -974,27 +1016,28 @@ impl Filesystem for RarGateFs {
                     Ok(bytes_written) => {
                         reply.written(bytes_written as u32);
                     }
-                    Err(_) => reply.error(libc::EIO),
+                    Err(_) => reply.error(Errno::EIO),
                 }
             }
-            Err(_) => reply.error(libc::ENOENT),
+            Err(_) => reply.error(Errno::ENOENT),
         }
     }
 
-    fn setattr(&mut self, _req: &Request, ino: u64, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>, size: Option<u64>, atime: Option<fuser::TimeOrNow>, mtime: Option<fuser::TimeOrNow>, _ctime: Option<std::time::SystemTime>, _fh: Option<u64>, _crtime: Option<std::time::SystemTime>, _chgtime: Option<std::time::SystemTime>, _bkuptime: Option<std::time::SystemTime>, flags: Option<u32>, reply: ReplyAttr) {
+    fn setattr(&self, _req: &Request, ino: INodeNo, mode: Option<u32>, uid: Option<u32>, gid: Option<u32>, size: Option<u64>, atime: Option<fuser::TimeOrNow>, mtime: Option<fuser::TimeOrNow>, _ctime: Option<std::time::SystemTime>, _fh: Option<FileHandle>, _crtime: Option<std::time::SystemTime>, _chgtime: Option<std::time::SystemTime>, _bkuptime: Option<std::time::SystemTime>, flags: Option<BsdFileFlags>, _kill_suid_gid: bool, reply: ReplyAttr) {
+        let ino = ino.0;
         debug!("setattr: ino={}, mode={:?}, uid={:?}, gid={:?}, size={:?}", ino, mode, uid, gid, size);
 
         // Check global read_only mode
         if self.filter_engine.read_only_enabled() {
             warn!("Blocked setattr (read_only enabled): ino={}", ino);
-            reply.error(libc::EROFS);
+            reply.error(Errno::EROFS);
             return;
         }
 
         let path = match self.get_path_from_inode(ino) {
             Some(path) => path.clone(),
             None => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -1002,7 +1045,7 @@ impl Filesystem for RarGateFs {
         // Check if this is protected content (extracted media or SFV-listed release file)
         if self.is_write_protected(&path) {
             warn!("Blocked setattr on protected file: {:?}", path);
-            reply.error(libc::EROFS);
+            reply.error(Errno::EROFS);
             return;
         }
 
@@ -1031,7 +1074,7 @@ impl Filesystem for RarGateFs {
                     let _ = file.set_len(size);
                 }
                 Err(_) => {
-                    reply.error(libc::EIO);
+                    reply.error(Errno::EIO);
                     return;
                 }
             }
@@ -1044,7 +1087,7 @@ impl Filesystem for RarGateFs {
             let metadata = match std::fs::metadata(&source_path) {
                 Ok(m) => m,
                 Err(_) => {
-                    reply.error(libc::EIO);
+                    reply.error(Errno::EIO);
                     return;
                 }
             };
@@ -1080,24 +1123,25 @@ impl Filesystem for RarGateFs {
                 let attr = self.build_file_attr(ino, &metadata, file_type, None);
                 reply.attr(&self.attr_timeout, &attr);
             }
-            Err(_) => reply.error(libc::EIO),
+            Err(_) => reply.error(Errno::EIO),
         }
     }
 
-    fn rename(&mut self, _req: &Request, parent: u64, name: &OsStr, newparent: u64, newname: &OsStr, _flags: u32, reply: fuser::ReplyEmpty) {
+    fn rename(&self, _req: &Request, parent: INodeNo, name: &OsStr, newparent: INodeNo, newname: &OsStr, _flags: RenameFlags, _owner: Option<Owner>, reply: fuser::ReplyEmpty) {
+        let (parent, newparent) = (parent.0, newparent.0);
         debug!("rename: parent={}, name={:?}, newparent={}, newname={:?}", parent, name, newparent, newname);
 
         // Check global read_only mode
         if self.filter_engine.read_only_enabled() {
             warn!("Blocked rename (read_only enabled): {:?}", name);
-            reply.error(libc::EROFS);
+            reply.error(Errno::EROFS);
             return;
         }
 
         let parent_path = match self.get_path_from_inode(parent) {
             Some(path) => path.clone(),
             None => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -1105,7 +1149,7 @@ impl Filesystem for RarGateFs {
         let newparent_path = match self.get_path_from_inode(newparent) {
             Some(path) => path.clone(),
             None => {
-                reply.error(libc::ENOENT);
+                reply.error(Errno::ENOENT);
                 return;
             }
         };
@@ -1117,7 +1161,7 @@ impl Filesystem for RarGateFs {
         // New companion files (subtitles, nfo) not named in the SFV are allowed.
         if self.is_write_protected(&old_path) {
             warn!("Blocked rename of protected content: {:?}", old_path);
-            reply.error(libc::EROFS);
+            reply.error(Errno::EROFS);
             return;
         }
 
@@ -1131,15 +1175,16 @@ impl Filesystem for RarGateFs {
         match std::fs::rename(&old_source, &new_source) {
             Ok(_) => {
                 // Update inode mappings
-                if let Some(&ino) = self.path_to_inode.get(&old_path) {
-                    self.path_to_inode.remove(&old_path);
+                let mut t = lock(&self.inodes);
+                if let Some(ino) = t.path_to_inode.remove(&old_path) {
                     // put() updates the value for an existing key without eviction
-                    self.inode_map.put(ino, new_path.clone());
-                    self.path_to_inode.insert(new_path, ino);
+                    t.map.put(ino, new_path.clone());
+                    t.path_to_inode.insert(new_path, ino);
                 }
+                drop(t);
                 reply.ok();
             }
-            Err(_) => reply.error(libc::EIO),
+            Err(_) => reply.error(Errno::EIO),
         }
     }
 }

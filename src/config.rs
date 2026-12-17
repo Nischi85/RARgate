@@ -73,6 +73,10 @@ pub struct SfvConfig {
     /// Directories without SFV files are always shown in permissive mode.
     /// Default: false (permissive always shows regardless of SFV)
     pub permissive_validates_sfv: Option<bool>,
+    /// Strict mode only: a release with no `.sfv` is shown if it is a complete RAR
+    /// volume set (gap-free numbering, last volume marked final in its own
+    /// headers) instead of being hidden forever. Default: false.
+    pub verify_rar_without_sfv: Option<bool>,
 }
 
 /// Configuration for SFV validation backoff (prevents log spam from repeated failures)
@@ -410,7 +414,7 @@ impl Config {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read config file: {}", path.display()))?;
         
-        let config: Config = serde_yaml::from_str(&content)
+        let config: Config = serde_yaml_ng::from_str(&content)
             .with_context(|| format!("Failed to parse config file: {}", path.display()))?;
         
         Ok(config)

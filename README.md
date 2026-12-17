@@ -180,6 +180,9 @@ rar2fs:
 sfv_validation:
   enabled: true
   default_mode: strict       # strict = require .sfv, permissive = show all
+  verify_rar_without_sfv: false  # strict: show a release that has no .sfv if its RAR
+                             # volume set is complete (no gaps, last volume marked
+                             # final in its own headers) instead of hiding it forever
   lazy_mode: true            # Validate on access, not upfront
   validation_backoff:
     max_failures: 3

@@ -56,6 +56,7 @@ filters:
 sfv_validation:
   enabled: true                     # Validate downloads against their .sfv checksum files before showing them
   default_mode: strict              # strict = require .sfv, permissive = show all
+  verify_rar_without_sfv: false     # strict: show a release with no .sfv if its RAR volume set is complete
   lazy_mode: true                   # Validate on access (faster browsing)
   log_failures: true                # Write failed SFV checks to log_file below
   log_file: /var/log/rargate-sfv-failures.log   # Where failed SFV validations are recorded

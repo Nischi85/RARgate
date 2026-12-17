@@ -1305,10 +1305,24 @@ impl WatchLoop {
     /// Drop the kernel's dentry/inode caches (`vm.drop_caches=2`) to evict a stale
     /// overlay directory listing. Best-effort: logged and ignored on failure. Used
     /// only as the overlay-refresh fallback when a re-read can't surface new content.
+    ///
+    /// Rate-limited globally: one drop evicts every stale listing at once, so a burst
+    /// of stuck directories (a whole season landing together — once ~40 in the same
+    /// second) needs only the first. The per-directory dedupe in
+    /// `refresh_overlay_cache` can't catch that, since each directory is different.
+    /// No `sync` beforehand: drop_caches never discards dirty data, and a global
+    /// sync of every filesystem per drop was the expensive part.
     fn drop_vfs_caches() {
         use std::io::Write as _;
-        // sync first so nothing is lost, then drop dentries + inodes.
-        let _ = std::process::Command::new("sync").status();
+        static LAST_DROP: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        {
+            let mut last = LAST_DROP.lock().unwrap_or_else(|e| e.into_inner());
+            if !drop_due(*last, Instant::now()) {
+                debug!("Overlay fallback: VFS caches dropped moments ago, skipping");
+                return;
+            }
+            *last = Some(Instant::now());
+        }
         match std::fs::OpenOptions::new().write(true).open("/proc/sys/vm/drop_caches") {
             Ok(mut f) => {
                 if let Err(e) = f.write_all(b"2\n") {
@@ -1320,9 +1334,26 @@ impl WatchLoop {
     }
 }
 
+/// Minimum gap between two VFS cache drops. Short enough that a release landing
+/// a few seconds after a drop still gets its own; long enough to fold a burst.
+const DROP_CACHES_MIN_GAP: Duration = Duration::from_secs(2);
+
+/// Whether a cache drop may run now, given when the last one ran.
+fn drop_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.saturating_duration_since(t) >= DROP_CACHES_MIN_GAP)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_drops_fold_a_burst() {
+        let t0 = Instant::now();
+        assert!(drop_due(None, t0), "first drop always runs");
+        assert!(!drop_due(Some(t0), t0 + Duration::from_millis(500)), "burst folded");
+        assert!(drop_due(Some(t0), t0 + DROP_CACHES_MIN_GAP), "next one after the gap");
+    }
     use std::time::{Duration, SystemTime};
 
     fn touch(path: &Path, age: Duration) {

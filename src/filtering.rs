@@ -553,11 +553,12 @@ impl FilterEngine {
         }
 
         // Snapshot hot-reloadable config once — holds lock only for the clone, not I/O
-        let (media_extensions, permissive_validates) = {
+        let (media_extensions, permissive_validates, verify_rar) = {
             let hot = self.hot.read().unwrap();
             (
                 Arc::clone(&hot.media_extensions),
                 hot.sfv_config.as_ref().and_then(|c| c.permissive_validates_sfv).unwrap_or(false),
+                hot.sfv_config.as_ref().and_then(|c| c.verify_rar_without_sfv).unwrap_or(false),
             )
         };
 
@@ -592,7 +593,8 @@ impl FilterEngine {
         };
         debug!("SFV validation for {}: mode={:?}, layer={}, hasSFV={}",
               source_path.display(), sfv_mode, layer_type, release_files.sfv.is_some());
-        let should_show = self.passes_sfv_check(backend_dir_path, sfv_mode, permissive_validates, &release_files);
+        let checks = SfvChecks { permissive_validates, verify_rar_without_sfv: verify_rar };
+        let should_show = self.passes_sfv_check(backend_dir_path, &source_path, sfv_mode, checks, &release_files);
 
         // Log the transition from hidden to visible once, so it is clear in the log when a
         // directory that was previously failing validation has become OK to show. Only fires
@@ -628,16 +630,21 @@ impl FilterEngine {
     }
 
     /// The SFV verdict for a directory holding media. Strict mode requires an SFV
-    /// whose files are all present. Permissive mode shows everything, unless
+    /// whose files are all present (or, with `verify_rar_without_sfv`, a complete RAR
+    /// volume set when there is no SFV). Permissive mode shows everything, unless
     /// `permissive_validates_sfv` is set: then an SFV, when present, must check out.
-    fn passes_sfv_check(&self, dir: &Path, mode: SfvMode, permissive_validates: bool, release_files: &ReleaseFiles) -> bool {
+    fn passes_sfv_check(&self, dir: &Path, source_dir: &Path, mode: SfvMode, checks: SfvChecks, release_files: &ReleaseFiles) -> bool {
         let mode_name = match mode {
             SfvMode::Strict => "strict",
-            SfvMode::Permissive if !permissive_validates => return true,
+            SfvMode::Permissive if !checks.permissive_validates => return true,
             SfvMode::Permissive => "permissive",
         };
         let Some(sfv_path) = &release_files.sfv else {
             if mode == SfvMode::Permissive {
+                return true;
+            }
+            if checks.verify_rar_without_sfv && crate::rar_volumes::sets_complete(source_dir) {
+                debug!("Showing {} (strict mode, no SFV, complete RAR volume set)", dir.display());
                 return true;
             }
             debug!("Hiding directory {} (strict mode, no SFV file)", dir.display());
@@ -652,6 +659,16 @@ impl FilterEngine {
         false
     }
 
+}
+
+/// Which optional checks `passes_sfv_check` applies (from hot-reloadable config).
+#[derive(Clone, Copy, Default)]
+struct SfvChecks {
+    permissive_validates: bool,
+    verify_rar_without_sfv: bool,
+}
+
+impl FilterEngine {
     /// Cache a show/hide decision for `dir` and return it.
     fn remember(&self, dir: &Path, should_show: bool, now: SystemTime) -> DirectoryInfo {
         let info = DirectoryInfo { should_show, timestamp: now };
@@ -848,17 +865,28 @@ mod tests {
     #[test]
     fn strict_mode_needs_a_complete_sfv() {
         let engine = test_engine(None);
-        let check = |files: &ReleaseFiles| engine.passes_sfv_check(Path::new("/d"), SfvMode::Strict, false, files);
+        let check = |files: &ReleaseFiles| {
+            engine.passes_sfv_check(Path::new("/d"), Path::new("/d"), SfvMode::Strict, SfvChecks::default(), files)
+        };
         assert!(!check(&release(None).1), "no SFV");
         assert!(!check(&release(Some("rel.r01")).1), "SFV lists a missing part");
         assert!(check(&release(Some("rel.r00")).1));
     }
 
     #[test]
+    fn strict_rar_fallback_still_hides_an_incomplete_set() {
+        let engine = test_engine(None);
+        let (dir, files) = release(None); // a lone .r00: no first volume, no SFV
+        let checks = SfvChecks { verify_rar_without_sfv: true, ..Default::default() };
+        assert!(!engine.passes_sfv_check(dir.path(), dir.path(), SfvMode::Strict, checks, &files));
+    }
+
+    #[test]
     fn permissive_mode_shows_everything_unless_told_to_validate() {
         let engine = test_engine(None);
         let check = |validates, files: &ReleaseFiles| {
-            engine.passes_sfv_check(Path::new("/d"), SfvMode::Permissive, validates, files)
+            let checks = SfvChecks { permissive_validates: validates, ..Default::default() };
+            engine.passes_sfv_check(Path::new("/d"), Path::new("/d"), SfvMode::Permissive, checks, files)
         };
         assert!(check(false, &release(Some("rel.r01")).1));
         assert!(check(true, &release(None).1), "no SFV: nothing to validate");
