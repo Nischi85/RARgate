@@ -42,6 +42,7 @@ mod plex_notifier;
 mod arr_notifier;
 mod sfv;
 mod rar_volumes;
+mod recent_changes;
 mod utils;
 
 use config::Config;

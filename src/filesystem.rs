@@ -29,6 +29,7 @@ use crate::backend::RarFsLimiter;
 use crate::config::Config;
 use crate::filtering::{FilterEngine, FilterReloadHandle};
 use crate::metrics::MetricsCollector;
+use crate::recent_changes::{Change, RecentChanges, RECENT_CHANGE_TTL};
 
 /// Default maximum number of entries in the inode LRU cache
 const DEFAULT_INODE_CACHE_SIZE: usize = 100_000;
@@ -78,6 +79,9 @@ pub struct RarGateFs {
     handles: Mutex<HandleTable>,
     /// Caps concurrent rar2fs directory walks shared with the FilterEngine.
     rar2fs_limiter: Arc<RarFsLimiter>,
+    /// Paths rargate itself created/deleted in the last minute; the source tree is
+    /// authoritative for them while rar2fs catches up (see recent_changes.rs).
+    recent: Mutex<RecentChanges>,
 }
 
 struct InodeTable {
@@ -149,6 +153,7 @@ impl RarGateFs {
             entry_timeout,
             handles: Mutex::new(HandleTable { open_files: HashMap::new(), next_fh: 1 }),
             rar2fs_limiter,
+            recent: Mutex::new(RecentChanges::new(RECENT_CHANGE_TTL)),
         }, reload_handle))
     }
 
@@ -254,8 +259,61 @@ impl RarGateFs {
         ino
     }
 
+    /// Drop a deleted path's inode. A re-created file must get a fresh number:
+    /// handing the kernel the old one revives its cached inode, stale size and all.
+    fn forget_inode(&self, path: &Path) {
+        let mut t = lock(&self.inodes);
+        if let Some(ino) = t.path_to_inode.remove(path) {
+            t.map.pop(&ino);
+        }
+    }
+
+    /// After renaming `from` to `to`: drop the inode of an overwritten target and
+    /// re-key the renamed entry plus, for a directory, everything cached under it
+    /// (otherwise the kernel's cached children resolve to the old, gone paths).
+    fn rename_inodes(&self, from: &Path, to: &Path, is_dir: bool) {
+        let mut t = lock(&self.inodes);
+        if let Some(overwritten) = t.path_to_inode.remove(to) {
+            t.map.pop(&overwritten);
+        }
+        let moved: Vec<(u64, PathBuf)> = if is_dir {
+            t.map.iter().filter(|(_, p)| p.starts_with(from)).map(|(i, p)| (*i, p.clone())).collect()
+        } else {
+            t.path_to_inode.get(from).map(|&i| (i, from.to_path_buf())).into_iter().collect()
+        };
+        for (ino, old) in moved {
+            let Ok(rest) = old.strip_prefix(from) else { continue };
+            let new = if rest.as_os_str().is_empty() { to.to_path_buf() } else { to.join(rest) };
+            t.path_to_inode.remove(&old);
+            // put() on an existing key updates it in place, no eviction.
+            t.map.put(ino, new.clone());
+            t.path_to_inode.insert(new, ino);
+        }
+    }
+
+    fn note_change(&self, path: &Path, change: Change) {
+        lock(&self.recent).note(path.to_path_buf(), change);
+    }
+
+    /// Metadata a lookup/getattr answers with: rar2fs's view, except for a path
+    /// rargate changed itself within RECENT_CHANGE_TTL, where the source decides —
+    /// rar2fs can still show a just-deleted file or a just-written file's old size,
+    /// and the kernel would pin that for attr/entry_timeout. `None` means ENOENT.
+    fn current_metadata(&self, path: &Path) -> Option<std::fs::Metadata> {
+        let recent = lock(&self.recent).lookup(path);
+        match recent {
+            Some(Change::Deleted) => std::fs::metadata(self.source_path(path)).ok(),
+            // Source first; fall back to the backend for archive-extracted content
+            // under a just-renamed directory, which exists only there.
+            Some(Change::Created) => std::fs::metadata(self.source_path(path))
+                .or_else(|_| std::fs::metadata(self.backend_path(path)))
+                .ok(),
+            None => std::fs::metadata(self.backend_path(path)).ok(),
+        }
+    }
+
     /// Check if deletion is allowed for a file/directory.
-    /// Returns Ok(source_path) if allowed, Err(errno) if blocked.
+    /// Returns Ok(mount-relative path) if allowed, Err(errno) if blocked.
     fn check_delete_allowed(&self, parent: u64, name: &OsStr) -> Result<PathBuf, Errno> {
         if self.filter_engine.read_only_enabled() {
             warn!("Blocked deletion (read_only enabled): {:?}", name);
@@ -279,7 +337,7 @@ impl RarGateFs {
             return Err(Errno::EROFS);
         }
 
-        Ok(self.source_path(&child_path))
+        Ok(child_path)
     }
 
     /// Check if a path contains RAR-extracted content (read-only protection)
@@ -397,10 +455,8 @@ impl Filesystem for RarGateFs {
             return;
         }
 
-        let backend_path = self.backend_path(&child_path);
-
-        match std::fs::metadata(&backend_path) {
-            Ok(metadata) => {
+        match self.current_metadata(&child_path) {
+            Some(metadata) => {
                 let ino = self.get_or_create_inode(child_path);
                 let file_type = if metadata.is_dir() {
                     FileType::Directory
@@ -412,7 +468,7 @@ impl Filesystem for RarGateFs {
                 let attr = self.build_file_attr(ino, &metadata, file_type, None);
                 reply.entry(&self.entry_timeout, &attr, Generation(0));
             }
-            Err(_) => reply.error(Errno::ENOENT),
+            None => reply.error(Errno::ENOENT),
         }
     }
     
@@ -450,10 +506,8 @@ impl Filesystem for RarGateFs {
             return;
         }
 
-        let backend_path = self.backend_path(&path);
-
-        match std::fs::metadata(&backend_path) {
-            Ok(metadata) => {
+        match self.current_metadata(&path) {
+            Some(metadata) => {
                 let file_type = if metadata.is_dir() {
                     FileType::Directory
                 } else if metadata.is_symlink() {
@@ -464,7 +518,7 @@ impl Filesystem for RarGateFs {
                 let attr = self.build_file_attr(ino, &metadata, file_type, None);
                 reply.attr(&self.attr_timeout, &attr);
             }
-            Err(_) => reply.error(Errno::ENOENT),
+            None => reply.error(Errno::ENOENT),
         }
     }
 
@@ -557,6 +611,24 @@ impl Filesystem for RarGateFs {
             }
         }
 
+        // rar2fs may still list a name rargate just deleted, or miss one it just
+        // created: for those, the source decides (see recent_changes.rs).
+        let patches = lock(&self.recent).children_of(&path);
+        for (name, _) in patches {
+            all_entries.retain(|(n, _, _)| *n != name);
+            dir_names.retain(|n| *n != name);
+            let child = path.join(&name);
+            if self.source_set_incomplete(&child) {
+                continue;
+            }
+            if let Ok(md) = std::fs::metadata(self.source_path(&child)) {
+                if md.is_dir() {
+                    dir_names.push(name.clone());
+                }
+                all_entries.push((name, md.is_dir(), false));
+            }
+        }
+
         let after_collect = Instant::now();
 
         // Validate all directories in parallel (or instantly with lazy mode)
@@ -646,9 +718,17 @@ impl Filesystem for RarGateFs {
             }
         };
 
-        let backend_path = self.backend_path(&path);
+        // A file rargate just wrote is opened from the source: rar2fs may not have
+        // caught up with it yet (or with its deletion).
+        let recent = lock(&self.recent).lookup(&path);
+        let opened = match recent {
+            Some(Change::Deleted) => std::fs::File::open(self.source_path(&path)),
+            Some(Change::Created) => std::fs::File::open(self.source_path(&path))
+                .or_else(|_| std::fs::File::open(self.backend_path(&path))),
+            None => std::fs::File::open(self.backend_path(&path)),
+        };
 
-        match std::fs::File::open(&backend_path) {
+        match opened {
             Ok(file) => {
                 let fh = {
                     let mut h = lock(&self.handles);
@@ -660,7 +740,7 @@ impl Filesystem for RarGateFs {
                 };
                 reply.opened(FileHandle(fh), FopenFlags::empty());
             }
-            Err(_) => reply.error(Errno::ENOENT),
+            Err(e) => reply.error(Errno::from(e)),
         }
     }
 
@@ -737,10 +817,16 @@ impl Filesystem for RarGateFs {
     fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
         let parent = parent.0;
         match self.check_delete_allowed(parent, name) {
-            Ok(source_path) => {
-                match std::fs::remove_file(&source_path) {
+            Ok(child_path) => {
+                let result = std::fs::remove_file(self.source_path(&child_path));
+                // Already gone counts too: it clears a stale entry rar2fs still shows.
+                if result.as_ref().map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |_| true) {
+                    self.forget_inode(&child_path);
+                    self.note_change(&child_path, Change::Deleted);
+                }
+                match result {
                     Ok(_) => reply.ok(),
-                    Err(_) => reply.error(Errno::EIO),
+                    Err(e) => reply.error(Errno::from(e)),
                 }
             }
             Err(errno) => reply.error(errno),
@@ -750,10 +836,16 @@ impl Filesystem for RarGateFs {
     fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: fuser::ReplyEmpty) {
         let parent = parent.0;
         match self.check_delete_allowed(parent, name) {
-            Ok(source_path) => {
-                match std::fs::remove_dir(&source_path) {
+            Ok(child_path) => {
+                let result = std::fs::remove_dir(self.source_path(&child_path));
+                // Already gone counts too: it clears a stale entry rar2fs still shows.
+                if result.as_ref().map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |_| true) {
+                    self.forget_inode(&child_path);
+                    self.note_change(&child_path, Change::Deleted);
+                }
+                match result {
                     Ok(_) => reply.ok(),
-                    Err(_) => reply.error(Errno::EIO),
+                    Err(e) => reply.error(Errno::from(e)),
                 }
             }
             Err(errno) => reply.error(errno),
@@ -853,6 +945,7 @@ impl Filesystem for RarGateFs {
                 // Return the new directory's attributes
                 match std::fs::metadata(&source_path) {
                     Ok(metadata) => {
+                        self.note_change(&dir_path, Change::Created);
                         let ino = self.get_or_create_inode(dir_path);
                         let attr = self.build_file_attr(ino, &metadata, FileType::Directory, Some((mode & 0o7777) as u16));
                         reply.entry(&self.entry_timeout, &attr, Generation(0));
@@ -862,7 +955,7 @@ impl Filesystem for RarGateFs {
             }
             Err(e) => {
                 warn!("mkdir failed: {:?}", e);
-                reply.error(Errno::EIO);
+                reply.error(Errno::from(e));
             }
         }
     }
@@ -907,6 +1000,7 @@ impl Filesystem for RarGateFs {
                 // Return the new file's attributes
                 match std::fs::metadata(&source_path) {
                     Ok(metadata) => {
+                        self.note_change(&file_path, Change::Created);
                         let ino = self.get_or_create_inode(file_path);
                         let attr = self.build_file_attr(ino, &metadata, FileType::RegularFile, Some((mode & 0o7777) as u16));
                         reply.entry(&self.entry_timeout, &attr, Generation(0));
@@ -916,7 +1010,7 @@ impl Filesystem for RarGateFs {
             }
             Err(e) => {
                 warn!("mknod failed: {:?}", e);
-                reply.error(Errno::EIO);
+                reply.error(Errno::from(e));
             }
         }
     }
@@ -961,6 +1055,7 @@ impl Filesystem for RarGateFs {
                 // Return the new file's attributes
                 match std::fs::metadata(&source_path) {
                     Ok(metadata) => {
+                        self.note_change(&file_path, Change::Created);
                         let ino = self.get_or_create_inode(file_path);
                         let attr = self.build_file_attr(ino, &metadata, FileType::RegularFile, Some((mode & 0o7777) as u16));
                         reply.created(&self.entry_timeout, &attr, Generation(0), FileHandle(0), FopenFlags::empty());
@@ -970,7 +1065,7 @@ impl Filesystem for RarGateFs {
             }
             Err(e) => {
                 warn!("create failed: {:?}", e);
-                reply.error(Errno::EIO);
+                reply.error(Errno::from(e));
             }
         }
     }
@@ -1014,6 +1109,9 @@ impl Filesystem for RarGateFs {
 
                 match file.write(data) {
                     Ok(bytes_written) => {
+                        // rar2fs keeps the old size for a while; serve this file
+                        // from the source until it catches up.
+                        self.note_change(&path, Change::Created);
                         reply.written(bytes_written as u32);
                     }
                     Err(_) => reply.error(Errno::EIO),
@@ -1068,15 +1166,18 @@ impl Filesystem for RarGateFs {
         }
 
         // Apply size (truncate)
+        // Must open for writing: ftruncate on a read-only fd fails (EINVAL), which
+        // used to be ignored, so `> file` over a longer file left its old tail.
+        // The kernel sends truncation here (no FUSE_ATOMIC_O_TRUNC), O_TRUNC included.
         if let Some(size) = size {
-            match std::fs::File::open(&source_path) {
-                Ok(file) => {
-                    let _ = file.set_len(size);
-                }
-                Err(_) => {
-                    reply.error(Errno::EIO);
-                    return;
-                }
+            let truncated = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&source_path)
+                .and_then(|file| file.set_len(size));
+            if let Err(e) = truncated {
+                warn!("truncate {:?} to {} failed: {}", path, size, e);
+                reply.error(Errno::from(e));
+                return;
             }
         }
 
@@ -1120,6 +1221,7 @@ impl Filesystem for RarGateFs {
                 } else {
                     FileType::RegularFile
                 };
+                self.note_change(&path, Change::Created);
                 let attr = self.build_file_attr(ino, &metadata, file_type, None);
                 reply.attr(&self.attr_timeout, &attr);
             }
@@ -1174,17 +1276,17 @@ impl Filesystem for RarGateFs {
 
         match std::fs::rename(&old_source, &new_source) {
             Ok(_) => {
-                // Update inode mappings
-                let mut t = lock(&self.inodes);
-                if let Some(ino) = t.path_to_inode.remove(&old_path) {
-                    // put() updates the value for an existing key without eviction
-                    t.map.put(ino, new_path.clone());
-                    t.path_to_inode.insert(new_path, ino);
+                let is_dir = std::fs::metadata(&new_source).map(|m| m.is_dir()).unwrap_or(false);
+                self.rename_inodes(&old_path, &new_path, is_dir);
+                {
+                    let mut r = lock(&self.recent);
+                    r.rename_tree(&old_path, &new_path);
+                    r.note(old_path, Change::Deleted);
+                    r.note(new_path, Change::Created);
                 }
-                drop(t);
                 reply.ok();
             }
-            Err(_) => reply.error(Errno::EIO),
+            Err(e) => reply.error(Errno::from(e)),
         }
     }
 }

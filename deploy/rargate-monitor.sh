@@ -166,6 +166,49 @@ log_crash() {
     log "Crash logged to $CRASH_LOG"
 }
 
+### --- Docker start gate ---
+# Docker may only be started once rargate AND its rar2fs backend are mounted and
+# actually list entries. A container started against a missing or empty mount
+# bind-mounts the bare mountpoint and never sees the real mount that comes up
+# later: on 2026-12-19 an auto-restart started Docker while rar2fs was down, and
+# Emby saw an empty /share, dropped the library and could not play anything.
+mounts_healthy() {
+    local m
+    for m in "$BACKEND_MOUNT" "$RARGATE_MOUNT"; do
+        mountpoint -q "$m" 2>/dev/null || return 1
+        [ -n "$(timeout 5 ls -A "$m" 2>/dev/null | head -n 1)" ] || return 1
+    done
+    return 0
+}
+
+# Healthy, then still healthy MOUNT_SETTLE_SECONDS later: rar2fs has been seen to
+# SIGSEGV a second or two after it mounts, so one good look isn't enough.
+MOUNT_SETTLE_SECONDS="${MOUNT_SETTLE_SECONDS:-20}"
+MOUNT_WAIT_SECONDS="${MOUNT_WAIT_SECONDS:-120}"
+wait_mounts_stable() {
+    local deadline=$(( $(date +%s) + MOUNT_WAIT_SECONDS ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+        if mounts_healthy; then
+            sleep "$MOUNT_SETTLE_SECONDS"
+            mounts_healthy && return 0
+        fi
+        sleep 3
+    done
+    return 1
+}
+
+docker_running() {
+    docker info >/dev/null 2>&1
+}
+
+start_docker_if_safe() {
+    if mounts_healthy; then
+        timeout "$AUTORESTART_DOCKER_TIMEOUT" bash -c "$DOCKER_START_CMD" 2>&1 | tee -a "$LOG_FILE" || log "docker start step exited non-zero (or timed out)"
+        return 0
+    fi
+    return 1
+}
+
 ### --- Check if monitoring is already running ---
 # A PID being alive isn't enough: PIDs get recycled, so we also check that
 # /proc/<pid>/comm is bash or rargate-monitor to avoid false positives.
@@ -216,6 +259,9 @@ monitor_loop() {
     local restart_attempts=0
     local last_restart_ts=0
     local gave_up_notified=0
+    # Set when an auto-restart stopped Docker but the mounts weren't healthy
+    # enough to start it again; the healthy branch starts it on recovery.
+    local docker_start_pending=0
 
     while true; do
         # Check if RARGate process is running
@@ -326,17 +372,36 @@ EOF
                 # Run the recovery sequence inline, each step wrapped in `timeout`
                 # so a hung child can't deadlock the whole monitor loop. Docker steps
                 # are gated by ENABLE_DOCKER_RESTART so non-Docker users can opt out.
-                if [ "$ENABLE_DOCKER_RESTART" = "1" ]; then
+                # Only bring Docker back if it was up before. If it is already
+                # stopped, someone is doing maintenance (or an earlier attempt left
+                # it pending) and starting it here is not ours to decide.
+                local docker_was_running=0
+                if [ "$ENABLE_DOCKER_RESTART" = "1" ] && { docker_running || [ "$docker_start_pending" = "1" ]; }; then
+                    docker_was_running=1
+                fi
+                if [ "$ENABLE_DOCKER_RESTART" != "1" ]; then
+                    log "Skipping docker stop (ENABLE_DOCKER_RESTART=0)"
+                elif docker_running; then
                     timeout "$AUTORESTART_DOCKER_TIMEOUT" bash -c "$DOCKER_STOP_CMD" 2>&1 | tee -a "$LOG_FILE" || log "docker stop step exited non-zero (or timed out)"
                 else
-                    log "Skipping docker stop (ENABLE_DOCKER_RESTART=0)"
+                    log "Docker already stopped — not stopping it"
                 fi
                 timeout "$AUTORESTART_SHUTDOWN_TIMEOUT" "$(dirname "$0")/userscripts-shutdown.sh" 2>&1 | tee -a "$LOG_FILE" || log "shutdown script exited non-zero (or timed out)"
                 timeout "$AUTORESTART_STARTUP_TIMEOUT"  "$(dirname "$0")/userscripts-startup.sh"  2>&1 | tee -a "$LOG_FILE" || log "startup script exited non-zero (or timed out)"
-                if [ "$ENABLE_DOCKER_RESTART" = "1" ]; then
-                    timeout "$AUTORESTART_DOCKER_TIMEOUT" bash -c "$DOCKER_START_CMD" 2>&1 | tee -a "$LOG_FILE" || log "docker start step exited non-zero (or timed out)"
-                else
+                if [ "$ENABLE_DOCKER_RESTART" != "1" ]; then
                     log "Skipping docker start (ENABLE_DOCKER_RESTART=0)"
+                elif [ "$docker_was_running" = "0" ]; then
+                    log "Docker was stopped before the restart — leaving it stopped"
+                elif wait_mounts_stable; then
+                    timeout "$AUTORESTART_DOCKER_TIMEOUT" bash -c "$DOCKER_START_CMD" 2>&1 | tee -a "$LOG_FILE" || log "docker start step exited non-zero (or timed out)"
+                    docker_start_pending=0
+                else
+                    docker_start_pending=1
+                    log "AUTO-RESTART: mounts not healthy — NOT starting Docker (containers would bind an empty mount); will start it once they recover"
+                    send_notification \
+                        "RARGate: Docker held stopped" \
+                        "The rargate/rar2fs mounts did not come back healthy after auto-restart attempt $restart_attempts, so Docker was left stopped rather than starting containers against an empty mount. It will be started automatically once the mounts are healthy." \
+                        "warning"
                 fi
 
                 rm -f "/var/run/rargate-intentional-shutdown-auto.flag" "/tmp/rargate-intentional-shutdown-auto.flag"
@@ -367,6 +432,18 @@ EOF
                 log "AUTO-RESTART: gave up after $MAX_RESTART_ATTEMPTS attempts — manual intervention required"
             fi
         else
+            # A restart that had to hold Docker back: start it now that the
+            # mounts are healthy (start_docker_if_safe re-checks they list entries).
+            if [ "$docker_start_pending" = "1" ] && [ "$ENABLE_DOCKER_RESTART" = "1" ]; then
+                if docker_running; then
+                    docker_start_pending=0
+                elif start_docker_if_safe; then
+                    docker_start_pending=0
+                    log "Mounts healthy again — started Docker that auto-restart had held back"
+                    send_notification "RARGate: Docker started" "Mounts recovered; Docker started." "normal"
+                fi
+            fi
+
             # Reset failure counter on success
             if [ $consecutive_failures -gt 0 ]; then
                 log "RARGate recovered after $consecutive_failures failures"

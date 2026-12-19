@@ -28,7 +28,9 @@ rar2fs:
   backend_mount: /path/to/rar2fs/backend      # Where rar2fs mounts the extracted view (internal — rargate reads from here)
   max_concurrent_reads: 4                             # Cap on parallel SFV validations against rar2fs (prevents overload)
   # rar2fs flags — tuned for streaming; only change if you know rar2fs
-  extra_options: "--seek-length=1 -o allow_other -o auto_unmount -o umask=0000 -o uid=99 -o gid=100 -o noatime -o warmup=20 -o max_read=1048576 -o max_readahead=1048576 -o async_read --iob-size=32 --hist-size=60"
+  # No "-o warmup": rar2fs's warmup threads race and SIGSEGV it (in unrar's
+  # LinksToDirs) within seconds of starting, about one start in three on a big library.
+  extra_options: "--seek-length=1 -o allow_other -o auto_unmount -o umask=0000 -o uid=99 -o gid=100 -o noatime -o max_read=1048576 -o max_readahead=1048576 -o async_read --iob-size=32 --hist-size=60"
 
 # ===================
 # FILTERING (hot-reloadable via SIGHUP)

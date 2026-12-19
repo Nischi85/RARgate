@@ -1,7 +1,33 @@
 # Changelog
 
-## Unreleased
+## v1.5.1
 
+- Fix: deleting a file through rargate and re-creating the same name straight away
+  failed with "No such file or directory" (and a later `rm` with EIO). rar2fs still
+  reported the deleted file for a few seconds, rargate passed that on, and the kernel
+  then kept the ghost entry for `entry_timeout` (600 s). rargate now remembers the paths
+  it created, wrote, renamed or deleted itself for 60 s and answers lookup, getattr,
+  open and readdir for those from the source tree. This also fixes a just-rewritten
+  file showing its old size (truncated reads).
+- Fix: truncation never worked. `setattr` opened the file read-only before
+  `set_len`, which fails, and the error was ignored, so overwriting a file with
+  shorter content (`> file`, an app rewriting its .nfo) left the old tail behind.
+  It now opens for writing and reports a failure.
+- Example config: rar2fs `-o warmup=20` removed. Its warmup threads crashed rar2fs
+  (SIGSEGV in unrar's `LinksToDirs`) within seconds of starting, about one start in
+  three standalone, without rargate involved; with warmup off, 0 crashes in 8 starts.
+- Monitor: auto-restart no longer starts Docker against a broken mount. It starts
+  Docker only if Docker was running before the restart (a stopped Docker means
+  maintenance), and only once rargate and the rar2fs backend are both mounted, list
+  entries, and still do 20 s later. Otherwise Docker is held stopped, a warning is
+  sent, and it is started automatically when the mounts recover. Before, an
+  auto-restart during a rar2fs crash started Docker anyway, the containers bound the
+  empty mountpoint, and Emby dropped its library.
+- A deleted path's inode number is released, so a re-created file gets a fresh one.
+- Directory renames re-key the cached paths under the directory, so files inside a
+  renamed folder stay reachable.
+- unlink, rmdir, rename, mkdir, mknod, create and open return the real error (EEXIST,
+  ENOTEMPTY, EACCES, …) instead of a blanket EIO or ENOENT.
 - Deploy: `deploy/rargate.logrotate`, installed to `/etc/logrotate.d/rargate` by
   `userscripts-startup.sh` on every start (size 10M, 5 compressed copies,
   copytruncate so the running writers are undisturbed).
