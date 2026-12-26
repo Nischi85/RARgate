@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.6.1
+
+- `deploy/userscripts-shutdown.sh` takes the overlay path from `merged_directory` in
+  `/etc/rargate/config.yaml` first. `/var/run/rargate-paths.conf` is shared by every
+  rargate instance on the host and rewritten by whichever started last, so a second
+  instance without an overlay could leave the path blank, and shutdown would then
+  skip unmounting the real overlay.
+- Internal cleanup with no change in behaviour: the Emby and Plex batch handlers now
+  live in their `BatchProcessor` implementations instead of being forwarded from
+  methods with the same name, and a duplicated test was removed.
+
 ## v1.6.0
 
 - New option `filters.flatten_multi_cd` (default off). A release split into `CD1`/`CD2`

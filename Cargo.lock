@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "rargate"
-version = "1.5.1"
+version = "1.6.1"
 dependencies = [
  "anyhow",
  "async-trait",
