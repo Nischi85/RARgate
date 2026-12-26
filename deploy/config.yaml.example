@@ -52,6 +52,15 @@ filters:
     hide_archives: true # Hide .rar/.r00 files, show extracted content
     cache_timeout: 900  # Seconds to cache results (inotify invalidates on changes)
 
+  # Releases split into CD1/CD2 (Disc1/Disc2) folders, which media servers show as
+  # separate movies identified from often title-less file names. Nothing on disk changes.
+  #   false / off   leave them as they are (default)
+  #   true / parts  show <release>-cd1.avi, <release>-cd2.avi (+ matching subtitles) in
+  #                 the release folder, so Emby/Jellyfin/Plex stack them as one movie
+  #   merge         show AVI parts as ONE <release>.avi built on the fly, with .srt
+  #                 subtitles merged to match; other releases fall back to parts
+  flatten_multi_cd: false
+
 # ===================
 # SFV VALIDATION (hot-reloadable via SIGHUP)
 # ===================

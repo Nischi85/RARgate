@@ -20,6 +20,10 @@ RARGate adds a filtering and orchestration layer on top of rar2fs: hiding junk f
 - **SFV validation** — strict mode (require valid checksums) or permissive mode (show everything)
 - **Write support** — create/modify/delete regular files (configurable, RAR content always protected)
 - **Overlay/UnionFS support** — automatic layer detection for verified vs unverified content
+- **Multi-CD releases** (optional) — a release split into `CD1`/`CD2` folders, which media
+  servers list as separate, often misidentified movies, can be shown as one movie: as
+  `<release>-cd1/-cd2` files the server stacks, or merged into a single `<release>.avi`
+  built on the fly with subtitles merged to match. Nothing on disk changes
 
 ### Media Server Integration
 - **Emby, Jellyfin, and Plex** — targeted library refresh when files change
@@ -206,7 +210,19 @@ filters:
   rar_archives:
     enabled: true
     hide_archives: true      # Hide .rar/.r00, show extracted content
+  flatten_multi_cd: merge    # Releases split into CD1/CD2 (Disc1/Disc2) folders:
+                             #   off   (default) leave them as they are
+                             #   parts show <release>-cd1.avi, <release>-cd2.avi in the
+                             #         release folder so Emby/Jellyfin/Plex stack them
+                             #   merge show AVI parts as ONE <release>.avi (new header and
+                             #         index in memory, video read from the parts) with
+                             #         per-language .srt merged; other releases → parts
 ```
+
+With `parts` or `merge`, the part folders are hidden from listings and protected from
+deletion; files inside them stay readable by their old path. A subtitle written for the
+merged movie (e.g. by Bazarr) becomes a real file that replaces the merged one. If
+Radarr tracked one of the parts before, re-import the merged file and rescan the movie.
 
 **Media Server Integration** (Emby/Jellyfin/Plex):
 ```yaml

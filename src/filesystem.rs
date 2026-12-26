@@ -31,6 +31,9 @@ use crate::filtering::{FilterEngine, FilterReloadHandle};
 use crate::metrics::MetricsCollector;
 use crate::recent_changes::{Change, RecentChanges, RECENT_CHANGE_TTL};
 
+/// How long a release's multi-CD layout (cd_stack.rs) is trusted before re-reading.
+const CD_STACK_TTL: Duration = Duration::from_secs(30);
+
 /// Default maximum number of entries in the inode LRU cache
 const DEFAULT_INODE_CACHE_SIZE: usize = 100_000;
 
@@ -82,7 +85,31 @@ pub struct RarGateFs {
     /// Paths rargate itself created/deleted in the last minute; the source tree is
     /// authoritative for them while rar2fs catches up (see recent_changes.rs).
     recent: Mutex<RecentChanges>,
+    /// `filters.flatten_multi_cd`: per-release flattened layout, `None` = not a
+    /// multi-CD release. The outer `None` means the feature is off.
+    cd_stacks: Option<Mutex<CdStackCache>>,
+    /// `merge` mode: merged layouts per release, reused while the part files' sizes
+    /// and mtimes are unchanged (parsing re-reads each part's index from rar2fs).
+    merges: Option<Mutex<MergeCache>>,
 }
+
+/// Release path -> (part files' identity, merged stack or `None` when refused).
+type MergeCache = HashMap<PathBuf, (Vec<(String, u64, i64)>, Option<Arc<crate::cd_stack::CdStack>>)>;
+
+/// An open FUSE handle: a real file, or a virtual merged file with its parts open.
+enum OpenFile {
+    Plain(std::fs::File),
+    Virtual(Arc<crate::cd_stack::VirtualFile>, Vec<std::fs::File>),
+}
+
+/// Fill `buf` from `file` at `offset`, failing on a short read.
+fn read_exact_at(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+/// Release path -> (when read, flattened layout or `None` for not multi-CD).
+type CdStackCache = HashMap<PathBuf, (Instant, Option<Arc<crate::cd_stack::CdStack>>)>;
 
 struct InodeTable {
     map: LruCache<u64, PathBuf>,
@@ -95,7 +122,7 @@ struct InodeTable {
 struct HandleTable {
     /// `Arc` so a read can clone the handle and drop the lock before the
     /// (possibly slow) rar2fs read.
-    open_files: HashMap<u64, Arc<std::fs::File>>,
+    open_files: HashMap<u64, Arc<OpenFile>>,
     next_fh: u64,
 }
 
@@ -143,6 +170,12 @@ impl RarGateFs {
                 .unwrap_or(60.0)
         );
 
+        use crate::config::FlattenMultiCd;
+        let flatten_mode = config.filters.as_ref().and_then(|f| f.flatten_multi_cd).unwrap_or_default();
+        if flatten_mode != FlattenMultiCd::Off {
+            info!("Multi-CD flattening enabled (filters.flatten_multi_cd: {:?})", flatten_mode);
+        }
+
         Ok((Self {
             backend_path,
             source_path,
@@ -154,6 +187,8 @@ impl RarGateFs {
             handles: Mutex::new(HandleTable { open_files: HashMap::new(), next_fh: 1 }),
             rar2fs_limiter,
             recent: Mutex::new(RecentChanges::new(RECENT_CHANGE_TTL)),
+            cd_stacks: (flatten_mode != FlattenMultiCd::Off).then(|| Mutex::new(HashMap::new())),
+            merges: (flatten_mode == FlattenMultiCd::Merge).then(|| Mutex::new(HashMap::new())),
         }, reload_handle))
     }
 
@@ -167,16 +202,275 @@ impl RarGateFs {
         self.filter_engine.set_metrics(metrics);
     }
 
-    /// Where a mount-relative path lives in the rar2fs backend.
+    /// Where a mount-relative path lives in the rar2fs backend. A virtual multi-CD
+    /// file name maps to the real part file (see cd_stack.rs).
     fn backend_path(&self, path: &Path) -> PathBuf {
-        let path = path.strip_prefix("/").unwrap_or(path);
-        self.backend_path.join(path)
+        let real = self.real_rel_path(path);
+        let real = real.strip_prefix("/").unwrap_or(&real);
+        self.backend_path.join(real)
     }
 
     /// Where a mount-relative path lives in the source (overlay) tree.
     fn source_path(&self, path: &Path) -> PathBuf {
-        let path = path.strip_prefix("/").unwrap_or(path);
-        self.source_path.join(path)
+        let real = self.real_rel_path(path);
+        let real = real.strip_prefix("/").unwrap_or(&real);
+        self.source_path.join(real)
+    }
+
+    fn raw_backend_path(&self, path: &Path) -> PathBuf {
+        self.backend_path.join(path.strip_prefix("/").unwrap_or(path))
+    }
+
+    fn raw_source_path(&self, path: &Path) -> PathBuf {
+        self.source_path.join(path.strip_prefix("/").unwrap_or(path))
+    }
+
+    /// The real mount-relative path behind `path`: itself, unless it is a flattened
+    /// multi-CD file, which becomes `<release>/<part folder>/<real name>`.
+    fn real_rel_path<'a>(&self, path: &'a Path) -> std::borrow::Cow<'a, Path> {
+        match self.cd_entry(path) {
+            Some(crate::cd_stack::Entry::Real { dir, name }) => {
+                path.parent().unwrap_or(Path::new("/")).join(dir).join(name).into()
+            }
+            _ => path.into(),
+        }
+    }
+
+    /// What a mount-relative path stands for in a flattened multi-CD release, if anything.
+    fn cd_entry(&self, path: &Path) -> Option<crate::cd_stack::Entry> {
+        self.cd_stacks.as_ref()?;
+        let (parent, name) = (path.parent()?, path.file_name()?.to_str()?);
+        let release = parent.file_name()?.to_str()?;
+        if !crate::cd_stack::could_be_virtual(release, name) {
+            return None;
+        }
+        self.cd_stack(parent)?.resolve(name).cloned()
+    }
+
+    /// The merged file behind `path` (`merge` mode), if it is one.
+    fn virtual_file(&self, path: &Path) -> Option<Arc<crate::cd_stack::VirtualFile>> {
+        match self.cd_entry(path)? {
+            crate::cd_stack::Entry::Virtual(vf) => Some(vf),
+            crate::cd_stack::Entry::Real { .. } => None,
+        }
+    }
+
+    /// Is `path` a hidden part folder of a flattened release, or inside one? Such
+    /// paths are not deletable or renamable through the mount: the part files behind
+    /// the flattened view would vanish, and tools still holding an old part path
+    /// (Radarr dropping its stale part records deletes their subtitles) would destroy
+    /// files the merged view is built from.
+    fn in_hidden_part_dir(&self, path: &Path) -> bool {
+        if self.cd_stacks.is_none() {
+            return false;
+        }
+        path.ancestors().take(2).any(|p| {
+            let (Some(parent), Some(name)) = (p.parent(), p.file_name().and_then(|n| n.to_str())) else { return false };
+            crate::cd_stack::part_number(name).is_some()
+                && self.cd_stack(parent).is_some_and(|s| s.is_part_dir(name))
+        })
+    }
+
+    /// Attributes of a merged file: its own size, the first part's timestamps.
+    fn virtual_attr(&self, ino: u64, vf: &crate::cd_stack::VirtualFile) -> FileAttr {
+        let md = std::fs::metadata(self.raw_backend_path(&vf.stat_path)).ok();
+        let time = |f: fn(&std::fs::Metadata) -> std::io::Result<std::time::SystemTime>| {
+            md.as_ref().and_then(|m| f(m).ok()).unwrap_or(UNIX_EPOCH)
+        };
+        let mtime = time(std::fs::Metadata::modified);
+        FileAttr {
+            ino: INodeNo(ino),
+            size: vf.size,
+            blocks: vf.size.div_ceil(STAT_BLOCK_SIZE),
+            atime: time(std::fs::Metadata::accessed),
+            mtime,
+            ctime: mtime,
+            crtime: mtime,
+            kind: FileType::RegularFile,
+            perm: self.default_permissions,
+            nlink: 1,
+            uid: DEFAULT_UID,
+            gid: DEFAULT_GID,
+            rdev: 0,
+            flags: 0,
+            blksize: FS_BLOCK_SIZE,
+        }
+    }
+
+    /// Open a merged file's parts in the backend.
+    fn open_virtual(&self, vf: &Arc<crate::cd_stack::VirtualFile>) -> std::io::Result<OpenFile> {
+        let files = vf.parts.iter().map(|p| std::fs::File::open(self.raw_backend_path(p))).collect::<std::io::Result<Vec<_>>>()?;
+        Ok(OpenFile::Virtual(Arc::clone(vf), files))
+    }
+
+    /// The flattened layout of the folder at `release` (mount-relative), cached for
+    /// CD_STACK_TTL. `None` when the feature is off or the folder isn't a complete,
+    /// unambiguous multi-CD release. Reads the backend only after the source-side
+    /// crash guard has cleared every folder involved.
+    fn cd_stack(&self, release: &Path) -> Option<Arc<crate::cd_stack::CdStack>> {
+        let cache = self.cd_stacks.as_ref()?;
+        if let Some((at, stack)) = lock(cache).get(release) {
+            if at.elapsed() < CD_STACK_TTL {
+                return stack.clone();
+            }
+        }
+        let stack = self.build_cd_stack(release).map(Arc::new);
+        let mut c = lock(cache);
+        if c.len() > 10_000 {
+            c.retain(|_, (at, _)| at.elapsed() < CD_STACK_TTL);
+        }
+        c.insert(release.to_path_buf(), (Instant::now(), stack.clone()));
+        stack
+    }
+
+    fn build_cd_stack(&self, release: &Path) -> Option<crate::cd_stack::CdStack> {
+        let release_name = release.file_name()?.to_str()?;
+        if self.source_set_incomplete(release) {
+            return None;
+        }
+        // Candidate part folders, from the source tree: no backend access needed yet.
+        let part_dirs: Vec<String> = std::fs::read_dir(self.raw_source_path(release))
+            .ok()?
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| crate::cd_stack::part_number(n).is_some())
+            .collect();
+        if part_dirs.len() < 2 {
+            return None;
+        }
+        if part_dirs.iter().any(|d| self.source_set_incomplete(&release.join(d))) {
+            return None;
+        }
+        // Every part must pass the same SFV validation a listing would apply.
+        let valid = self.filter_engine.should_show_directories_parallel(&self.raw_backend_path(release), &part_dirs);
+        if part_dirs.iter().any(|d| !valid.get(d).copied().unwrap_or(true)) {
+            return None;
+        }
+        let mut parts = Vec::with_capacity(part_dirs.len());
+        for dir in part_dirs {
+            let backend_dir = self.raw_backend_path(&release.join(&dir));
+            let files: Vec<String> = {
+                let _permit = self.rar2fs_limiter.acquire();
+                std::fs::read_dir(&backend_dir)
+                    .ok()?
+                    .flatten()
+                    .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|n| self.filter_engine.should_show_file(&backend_dir, n))
+                    .collect()
+            };
+            parts.push((dir, files));
+        }
+        let layout = crate::cd_stack::layout(&parts, |n| self.filter_engine.is_media_file(n))?;
+        if self.merges.is_some() {
+            if let Some(stack) = self.merged_stack(release, release_name, &layout) {
+                return Some((*stack).clone());
+            }
+        }
+        let stack = crate::cd_stack::build_parts(release_name, &layout);
+        debug!("Multi-CD release flattened: {} ({} files)", release.display(), stack.files.len());
+        Some(stack)
+    }
+
+    /// `merge` mode: one `<release>.avi` plus merged `.srt` files, or `None` to fall
+    /// back to the parts view. Cached per release until a part file changes.
+    fn merged_stack(&self, release: &Path, release_name: &str, layout: &[crate::cd_stack::Part]) -> Option<Arc<crate::cd_stack::CdStack>> {
+        use crate::cd_stack::{CdStack, Entry, VirtualFile};
+        use std::os::unix::fs::MetadataExt;
+        let cache = self.merges.as_ref()?;
+
+        // Identity of every file involved: a change (e.g. a new subtitle) rebuilds. The
+        // release folder's own mtime catches a real file added next to the merged ones.
+        let mut key = Vec::new();
+        if let Ok(md) = std::fs::metadata(self.raw_source_path(release)) {
+            key.push((String::new(), 0, md.mtime()));
+        }
+        for p in layout {
+            for (_, name) in &p.files {
+                let rel = release.join(&p.dir).join(name);
+                let md = std::fs::metadata(self.raw_backend_path(&rel)).ok()?;
+                key.push((format!("{}/{}", p.dir, name), md.len(), md.mtime()));
+            }
+        }
+        if let Some((k, stack)) = lock(cache).get(release) {
+            if *k == key {
+                return stack.clone();
+            }
+        }
+
+        let built = (|| -> Result<CdStack, String> {
+            let ext = |n: &str| n.rfind('.').map(|i| n[i..].to_string()).unwrap_or_default();
+            let media_ext = ext(&layout[0].media);
+            if layout.iter().any(|p| !ext(&p.media).eq_ignore_ascii_case(".avi")) {
+                return Err("parts are not all AVI".into());
+            }
+            let media: Vec<PathBuf> = layout.iter().map(|p| release.join(&p.dir).join(&p.media)).collect();
+            let mut infos = Vec::with_capacity(media.len());
+            for m in &media {
+                let mut f = std::fs::File::open(self.raw_backend_path(m)).map_err(|e| format!("{}: {e}", m.display()))?;
+                let len = f.metadata().map_err(|e| e.to_string())?.len();
+                infos.push(crate::avi_merge::parse(&mut f, len).map_err(|e| format!("{}: {e}", m.display()))?);
+            }
+            let pieces = crate::avi_merge::merge(&infos)?;
+            let mut offsets = vec![0u64];
+            for i in &infos[..infos.len() - 1] {
+                offsets.push(offsets.last().unwrap() + i.video_ms().ok_or("no video stream length")?);
+            }
+
+            // A real file already in the release folder wins over a virtual one.
+            let existing: std::collections::HashSet<String> = std::fs::read_dir(self.raw_source_path(release))
+                .map(|rd| rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect())
+                .unwrap_or_default();
+            let mut stack = CdStack { part_dirs: layout.iter().map(|p| p.dir.clone()).collect(), files: Vec::new() };
+            let name = format!("{release_name}{media_ext}");
+            if existing.contains(&name) {
+                return Err(format!("{name} already exists"));
+            }
+            stack.files.push((name, Entry::Virtual(Arc::new(VirtualFile::new(pieces, media.clone(), media[0].clone())))));
+
+            let mut srt_suffixes: Vec<&String> = layout
+                .iter()
+                .flat_map(|p| p.files.iter().map(|(suffix, _)| suffix))
+                .filter(|s| s.to_ascii_lowercase().ends_with(".srt"))
+                .collect();
+            srt_suffixes.sort();
+            srt_suffixes.dedup();
+            for suffix in srt_suffixes {
+                let name = format!("{release_name}{suffix}");
+                if existing.contains(&name) {
+                    continue;
+                }
+                let contents: Vec<Option<Vec<u8>>> = layout
+                    .iter()
+                    .map(|p| {
+                        let real = p.files.iter().find(|(s, _)| s == suffix)?;
+                        std::fs::read(self.raw_backend_path(&release.join(&p.dir).join(&real.1))).ok()
+                    })
+                    .collect();
+                let merged = crate::avi_merge::merge_srt(&contents, &offsets);
+                let vf = VirtualFile::new(vec![crate::avi_merge::Piece::Mem(merged)], Vec::new(), media[0].clone());
+                stack.files.push((name, Entry::Virtual(Arc::new(vf))));
+            }
+            Ok(stack)
+        })();
+
+        let stack = match built {
+            Ok(s) => {
+                info!("Multi-CD release merged: {} ({} files)", release.display(), s.files.len());
+                Some(Arc::new(s))
+            }
+            Err(reason) => {
+                info!("Multi-CD release not merged, showing parts: {}: {}", release.display(), reason);
+                None
+            }
+        };
+        let mut c = lock(cache);
+        if c.len() > 256 {
+            c.clear();
+        }
+        c.insert(release.to_path_buf(), (key, stack.clone()));
+        stack
     }
 
     /// Crash guard: is the directory at `relative_path` a still-downloading RAR set?
@@ -293,6 +587,38 @@ impl RarGateFs {
 
     fn note_change(&self, path: &Path, change: Change) {
         lock(&self.recent).note(path.to_path_buf(), change);
+        // A file appearing in a release folder or one of its part folders can change
+        // the flattened view (a real subtitle replaces a merged one, a new part
+        // subtitle joins the merge): drop the cached layouts so the next access rebuilds.
+        for dir in path.ancestors().skip(1).take(2) {
+            if let Some(c) = &self.cd_stacks {
+                lock(c).remove(dir);
+            }
+            if let Some(m) = &self.merges {
+                lock(m).remove(dir);
+            }
+        }
+    }
+
+    /// A write to a merged subtitle (e.g. Bazarr saving a new `<release>.en.srt` over
+    /// the one rargate merged from the parts) turns it into a real file in the release
+    /// folder, which from then on replaces the merged one. `truncate` starts it empty,
+    /// otherwise it starts with the merged content. Returns false if `path` is not a
+    /// merged subtitle; merged video stays read-only.
+    fn materialize_virtual_sub(&self, path: &Path, truncate: bool) -> std::io::Result<bool> {
+        let Some(vf) = self.virtual_file(path) else { return Ok(false) };
+        if !vf.parts.is_empty() {
+            return Ok(false);
+        }
+        let content = if truncate {
+            Vec::new()
+        } else {
+            vf.read(0, vf.size as usize, |_, _, _| Err(std::io::Error::other("subtitle has no parts")))?
+        };
+        std::fs::write(self.raw_source_path(path), content)?;
+        self.note_change(path, Change::Created);
+        info!("Merged subtitle replaced by a real file: {}", path.display());
+        Ok(true)
     }
 
     /// Metadata a lookup/getattr answers with: rar2fs's view, except for a path
@@ -331,6 +657,16 @@ impl RarGateFs {
         };
 
         let child_path = parent_path.join(name);
+
+        if self.virtual_file(&child_path).is_some() {
+            warn!("Blocked deletion of a merged multi-CD file: {:?}", child_path);
+            return Err(Errno::EROFS);
+        }
+
+        if self.in_hidden_part_dir(&child_path) {
+            warn!("Blocked deletion inside a flattened multi-CD part folder: {:?}", child_path);
+            return Err(Errno::EROFS);
+        }
 
         if self.is_extracted_media(&child_path) {
             warn!("Blocked deletion of RAR-extracted media: {:?}", child_path);
@@ -418,7 +754,10 @@ impl RarGateFs {
     /// content. New companion files not named in the SFV (subtitles, nfo, artwork) stay
     /// writable. Deletion is governed separately by `is_extracted_media` only.
     fn is_write_protected(&self, path: &Path) -> bool {
-        self.is_extracted_media(path) || self.is_listed_in_sfv(path)
+        self.virtual_file(path).is_some()
+            || self.in_hidden_part_dir(path)
+            || self.is_extracted_media(path)
+            || self.is_listed_in_sfv(path)
     }
 }
 
@@ -455,6 +794,12 @@ impl Filesystem for RarGateFs {
             return;
         }
 
+        if let Some(vf) = self.virtual_file(&child_path) {
+            let ino = self.get_or_create_inode(child_path);
+            reply.entry(&self.entry_timeout, &self.virtual_attr(ino, &vf), Generation(0));
+            return;
+        }
+
         match self.current_metadata(&child_path) {
             Some(metadata) => {
                 let ino = self.get_or_create_inode(child_path);
@@ -484,6 +829,11 @@ impl Filesystem for RarGateFs {
             }
         };
         
+        if let Some(vf) = self.virtual_file(&path) {
+            reply.attr(&self.attr_timeout, &self.virtual_attr(ino, &vf));
+            return;
+        }
+
         // CRASH GUARD: for a still-downloading set, stat the SOURCE rather than the
         // backend so rar2fs isn't asked to parse partial volumes. readdir/lookup
         // already hide these; this covers a cached inode being re-stat'd.
@@ -634,6 +984,18 @@ impl Filesystem for RarGateFs {
         // Validate all directories in parallel (or instantly with lazy mode)
         let dir_validation_results = self.filter_engine.should_show_directories_parallel(&backend_path, &dir_names);
 
+        // Multi-CD release: list the parts' files flattened instead of the part folders.
+        if self.cd_stacks.is_some() && dir_names.iter().filter(|d| crate::cd_stack::part_number(d).is_some()).count() >= 2 {
+            if let Some(stack) = self.cd_stack(&path) {
+                all_entries.retain(|(n, _, _)| !stack.is_part_dir(n));
+                for (virtual_name, _) in &stack.files {
+                    if !all_entries.iter().any(|(n, _, _)| n == virtual_name) {
+                        all_entries.push((virtual_name.clone(), false, false));
+                    }
+                }
+            }
+        }
+
         let after_validation = Instant::now();
         let total_entries = all_entries.len();
 
@@ -706,7 +1068,7 @@ impl Filesystem for RarGateFs {
         }
     }
     
-    fn open(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
+    fn open(&self, _req: &Request, ino: INodeNo, flags: OpenFlags, _kill_suid_gid: bool, reply: ReplyOpen) {
         let ino = ino.0;
         debug!("open: ino={}", ino);
 
@@ -718,14 +1080,24 @@ impl Filesystem for RarGateFs {
             }
         };
 
+        // Opening a merged subtitle for writing makes it a real file first.
+        if flags.0 & libc::O_ACCMODE != libc::O_RDONLY && !self.filter_engine.read_only_enabled() {
+            if let Err(e) = self.materialize_virtual_sub(&path, flags.0 & libc::O_TRUNC != 0) {
+                reply.error(Errno::from(e));
+                return;
+            }
+        }
+
         // A file rargate just wrote is opened from the source: rar2fs may not have
         // caught up with it yet (or with its deletion).
         let recent = lock(&self.recent).lookup(&path);
-        let opened = match recent {
-            Some(Change::Deleted) => std::fs::File::open(self.source_path(&path)),
-            Some(Change::Created) => std::fs::File::open(self.source_path(&path))
-                .or_else(|_| std::fs::File::open(self.backend_path(&path))),
-            None => std::fs::File::open(self.backend_path(&path)),
+        let opened = match (recent, self.virtual_file(&path)) {
+            (None, Some(vf)) => self.open_virtual(&vf),
+            (Some(Change::Deleted), _) => std::fs::File::open(self.source_path(&path)).map(OpenFile::Plain),
+            (Some(Change::Created), _) => std::fs::File::open(self.source_path(&path))
+                .or_else(|_| std::fs::File::open(self.backend_path(&path)))
+                .map(OpenFile::Plain),
+            (None, None) => std::fs::File::open(self.backend_path(&path)).map(OpenFile::Plain),
         };
 
         match opened {
@@ -766,6 +1138,17 @@ impl Filesystem for RarGateFs {
                     Some(path) => path.clone(),
                     None => { reply.error(Errno::ENOENT); return; }
                 };
+                if let Some(vf) = self.virtual_file(&path) {
+                    let data = self.open_virtual(&vf).and_then(|h| match &h {
+                        OpenFile::Virtual(vf, files) => vf.read(offset, size as usize, |p, o, b| read_exact_at(&files[p], o, b)),
+                        OpenFile::Plain(_) => unreachable!(),
+                    });
+                    match data {
+                        Ok(d) => reply.data(&d),
+                        Err(_) => reply.error(Errno::EIO),
+                    }
+                    return;
+                }
                 let backend_path = self.backend_path(&path);
                 match std::fs::File::open(&backend_path) {
                     Ok(mut f) => {
@@ -788,13 +1171,26 @@ impl Filesystem for RarGateFs {
         // Use read_at (pread) to avoid clobbering the file's seek position —
         // FUSE reads can arrive out of order from multiple concurrent readers
         // sharing one file handle.
-        let mut buffer = vec![0u8; size as usize];
-        match file.read_at(&mut buffer, offset) {
-            Ok(bytes_read) => {
-                buffer.truncate(bytes_read);
-                reply.data(&buffer);
+        match &*file {
+            OpenFile::Plain(file) => {
+                let mut buffer = vec![0u8; size as usize];
+                match file.read_at(&mut buffer, offset) {
+                    Ok(bytes_read) => {
+                        buffer.truncate(bytes_read);
+                        reply.data(&buffer);
+                    }
+                    Err(_) => reply.error(Errno::EIO),
+                }
             }
-            Err(_) => reply.error(Errno::EIO),
+            OpenFile::Virtual(vf, files) => {
+                match vf.read(offset, size as usize, |p, o, b| read_exact_at(&files[p], o, b)) {
+                    Ok(data) => reply.data(&data),
+                    Err(e) => {
+                        warn!("read of merged multi-CD file failed at offset {}: {}", offset, e);
+                        reply.error(Errno::EIO)
+                    }
+                }
+            }
         }
     }
 
@@ -1139,6 +1535,12 @@ impl Filesystem for RarGateFs {
                 return;
             }
         };
+
+        // Truncating or changing a merged subtitle makes it a real file first.
+        if let Err(e) = self.materialize_virtual_sub(&path, size == Some(0)) {
+            reply.error(Errno::from(e));
+            return;
+        }
 
         // Check if this is protected content (extracted media or SFV-listed release file)
         if self.is_write_protected(&path) {

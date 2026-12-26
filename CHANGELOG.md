@@ -1,5 +1,31 @@
 # Changelog
 
+## v1.6.0
+
+- New option `filters.flatten_multi_cd` (default off). A release split into `CD1`/`CD2`
+  (or `Disc1`/`Disc2`) folders is shown as one folder holding
+  `<release>-cd1.avi`, `<release>-cd2.avi` and their matching subtitles. Emby, Jellyfin
+  and Plex stack parts only when they share a folder, so before this each part was a
+  separate movie, identified from file names like `dvf-rba-xvid.avi` that carry no
+  title and so often matched the wrong film. Nothing on disk changes. The part folders
+  are hidden from listings but still open by name, so paths recorded earlier (Radarr)
+  keep working. A release is left as it is unless every part passes validation and
+  holds exactly one video.
+- `flatten_multi_cd: merge` goes further for AVI releases: the parts appear as one
+  `<release>.avi`. rargate builds a new header (combined frame counts and stream
+  lengths) and one combined `idx1` index in memory and reads the video data straight
+  from the parts, so seeking works across the join. Per-language `.srt` files are
+  merged too, with later parts' timings shifted. Parts are merged only if they are
+  single-RIFF AVI files with an index and identical stream formats; anything else is
+  shown as cd1/cd2 parts. `true`/`false` still work and mean `parts`/`off`.
+- Writing to a merged subtitle (Bazarr saving `<release>.en.srt` for the merged
+  movie) turns it into a real file in the release folder, which then replaces the
+  merged one. The merged video stays read-only.
+- Files inside the hidden part folders of a flattened release can't be deleted or
+  renamed through the mount. Radarr, rescanning after the switch, drops its old part
+  records and deletes their subtitles; those files are what the merged view is
+  built from.
+
 ## v1.5.1
 
 - Fix: deleting a file through rargate and re-creating the same name straight away

@@ -108,6 +108,43 @@ pub struct FiltersConfig {
     /// Default: mkv, mp4, avi, m4v, mov, wmv, flv, mpg, mpeg, mp3, flac, m4a, wav, aac, ogg, wma, iso, img, bin, cue
     pub media_extensions: Option<Vec<String>>,
     pub rar_archives: Option<RarArchiveConfig>,
+    /// Releases split into CD1/CD2 (Disc1/Disc2) part folders (see cd_stack.rs):
+    /// `false`/`off` (default) leaves them alone; `true`/`parts` shows
+    /// `<release>-cd1.ext`, `<release>-cd2.ext` in the release folder so media servers
+    /// stack them; `merge` shows AVI parts as one `<release>.avi` (falls back to `parts`).
+    pub flatten_multi_cd: Option<FlattenMultiCd>,
+}
+
+/// `filters.flatten_multi_cd`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlattenMultiCd {
+    #[default]
+    Off,
+    Parts,
+    Merge,
+}
+
+impl<'de> Deserialize<'de> for FlattenMultiCd {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Str(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(false) => Ok(Self::Off),
+            Raw::Bool(true) => Ok(Self::Parts),
+            Raw::Str(s) => match s.to_ascii_lowercase().as_str() {
+                "off" | "false" | "no" => Ok(Self::Off),
+                "parts" | "true" | "yes" => Ok(Self::Parts),
+                "merge" => Ok(Self::Merge),
+                other => Err(serde::de::Error::custom(format!(
+                    "flatten_multi_cd: expected off, parts or merge, got '{other}'"
+                ))),
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

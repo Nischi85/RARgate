@@ -30,6 +30,8 @@ use tracing::{info, warn, error, debug};
 
 mod config;
 mod filesystem;
+mod cd_stack;
+mod avi_merge;
 mod backend;
 mod filtering;
 mod metrics;

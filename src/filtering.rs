@@ -789,6 +789,7 @@ mod tests {
                 media_extensions: None,
                 rar_archives: None,
                 include_dirs,
+                flatten_multi_cd: None,
             }),
             overlay_reference: None,
             unionfs_reference: None,
