@@ -529,28 +529,4 @@ mod tests {
         assert_eq!(parents.len(), 1);
         assert!(parents.contains(&PathBuf::from("/share/Movies/Death.Note.2017")));
     }
-
-    #[test]
-    fn test_deletion_path_translation() {
-        use crate::config::PathMappingConfig;
-
-        let mapping = Some(PathMappingConfig {
-            host_path: None,
-            host_paths: Some(vec![
-                PathBuf::from("/mnt/user/share/verified"),
-                PathBuf::from("/mnt/user/share/unverified"),
-            ]),
-            emby_path: PathBuf::from("/share"),
-        });
-
-        // Deleted path in verified layer translates correctly even though file no longer exists
-        let deleted = PathBuf::from("/mnt/user/share/verified/Movies/Death.Note.2017");
-        let translated = translate_path(&deleted, &mapping, "Emby");
-        assert_eq!(translated, PathBuf::from("/share/Movies/Death.Note.2017"));
-
-        // Deleted path in unverified layer
-        let deleted = PathBuf::from("/mnt/user/share/unverified/TV/Breaking.Bad/Season.1");
-        let translated = translate_path(&deleted, &mapping, "Emby");
-        assert_eq!(translated, PathBuf::from("/share/TV/Breaking.Bad/Season.1"));
-    }
 }

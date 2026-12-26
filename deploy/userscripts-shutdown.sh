@@ -23,16 +23,23 @@ fi
 # BIN_DIR is the directory containing this script and the rargate binary.
 BIN_DIR="/path/to/rargate/deploy"
 BACKEND="overlay"  # or "unionfs"
+CONFIG_FILE="/etc/rargate/config.yaml"
 
-# Path defaults — overridden by /var/run/rargate-paths.conf if rargate has
-# run at least once (single source of truth = config.yaml).
+# Path defaults — overridden by config.yaml and /var/run/rargate-paths.conf.
 RARGATE_MOUNT="/mnt/user/rargate"
 MERGED="/mnt/user/share/overlay_merged"
 
 # shellcheck disable=SC1091
 source /var/run/rargate-paths.conf 2>/dev/null || true
-MERGED="${OVERLAY_MERGED:-$MERGED}"
 # RARGATE_MOUNT is set directly by rargate-paths.conf when present.
+
+# rargate-paths.conf is one file shared by every rargate instance on the host,
+# rewritten by whichever started last. If that was a second instance without an
+# overlay, OVERLAY_MERGED comes back blank and the real overlay would be
+# skipped. config.yaml is the source of truth for the main instance's overlay,
+# so prefer it, then the conf file, then the default above.
+CONFIG_MERGED=$(grep "^  merged_directory:" "$CONFIG_FILE" 2>/dev/null | sed 's/^[^:]*: *//; s/ *#.*//' | tr -d '"')
+MERGED="${CONFIG_MERGED:-${OVERLAY_MERGED:-$MERGED}}"
 
 ### --- Timeouts ---
 MAX_WAIT=30

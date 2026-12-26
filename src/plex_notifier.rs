@@ -156,6 +156,146 @@ impl PlexNotifier {
         run_debounce_loop(self, receiver, debounce_duration).await;
     }
 
+    /// Get cached sections or fetch from API
+    async fn get_sections_cache(&self) -> Result<Vec<PlexDirectory>> {
+        info!("Plex: Getting sections from cache or API...");
+        self.sections_cache.get_or_fetch(|| async {
+            self.fetch_sections().await
+        }).await
+    }
+
+    /// Fetch all library sections from Plex API
+    async fn fetch_sections(&self) -> Result<Vec<PlexDirectory>> {
+        let url = &self.config.fetch_sections_url;
+        debug!("Plex: Fetching library sections");
+
+        let response = self.client
+            .get(url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+            .context("Failed to fetch library sections from Plex API")?;
+
+        let body = response
+            .text()
+            .await
+            .context("Failed to read Plex API response body")?;
+
+        let response: PlexSectionsResponse = serde_json::from_str(&body)
+            .context("Failed to parse Plex sections response")?;
+
+        let sections = response.media_container.directories.unwrap_or_default();
+
+        for section in &sections {
+            debug!("Plex: Section '{}' (key={}, type={})", section.title, section.key, section.section_type);
+        }
+
+        Ok(sections)
+    }
+
+    /// Find which library section contains a given path
+    async fn find_section_for_path(&self, path: &Path) -> Result<Option<String>> {
+        let sections = self.get_sections_cache().await?;
+
+        let path_str = path.to_string_lossy();
+        let components: Vec<&str> = path_str.split('/').collect();
+
+        // Common Plex library names
+        let common_sections = ["Movies", "TV Shows", "TV", "Television", "Music", "Photos", "Home Videos"];
+
+        // Check if any path component matches a known section
+        for component in &components {
+            // Try exact match
+            for section in &sections {
+                if section.title == *component {
+                    debug!("Plex: Matched section '{}' for path {:?}", section.title, path);
+                    return Ok(Some(section.key.clone()));
+                }
+            }
+
+            // Try case-insensitive match against common sections
+            for section_name in &common_sections {
+                if component.eq_ignore_ascii_case(section_name) {
+                    for section in &sections {
+                        if section.title.eq_ignore_ascii_case(section_name) {
+                            debug!("Plex: Matched section '{}' (case-insensitive) for path {:?}",
+                                   section.title, path);
+                            return Ok(Some(section.key.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        debug!("Plex: No specific section found for {:?}", path);
+        Ok(None)
+    }
+
+    /// Refresh a specific path within a library section
+    async fn refresh_path_in_section(&self, section_key: &str, path: &Path) -> Result<()> {
+        // section_key and path vary per call; base URL and token are pre-built
+        let path_str = path.to_string_lossy();
+        let url = format!(
+            "{}{}refresh?path={}&X-Plex-Token={}",
+            self.config.section_refresh_base,
+            section_key,
+            urlencoding::encode(&path_str),
+            self.config.token
+        );
+
+        info!("Plex: [TARGETED] Refreshing path {:?} in section {}", path, section_key);
+
+        let description = format!("path refresh in section {}", section_key);
+        post_with_retry(
+            &self.client,
+            &url,
+            &description,
+            "Plex",
+            self.config.max_retries,
+            self.config.retry_delay_ms,
+        )
+        .await
+        .context("Failed to refresh path in Plex section")?;
+
+        info!("Plex: [TARGETED] Successfully refreshed path in section {}", section_key);
+
+        Ok(())
+    }
+
+    /// Trigger a full library refresh (fallback)
+    async fn refresh_library(&self) -> Result<()> {
+        info!("Plex: [FALLBACK] Starting full library scan...");
+
+        post_with_retry(
+            &self.client,
+            &self.config.full_library_url,
+            "full library scan",
+            "Plex",
+            self.config.max_retries,
+            self.config.retry_delay_ms,
+        )
+        .await?;
+
+        info!("Plex: [FALLBACK] Full library scan triggered successfully");
+
+        Ok(())
+    }
+}
+
+/// Glue to plug `PlexNotifier` into the shared `run_debounce_loop`. The actual batch
+/// logic lives here; helpers it uses stay in the inherent impl above.
+#[async_trait::async_trait]
+impl BatchProcessor for PlexNotifier {
+    fn server_name(&self) -> &str {
+        "Plex"
+    }
+
+    fn increment_notification_counter(&self) {
+        if let Some(m) = &self.metrics {
+            m.plex_notifications.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Process a batch of created/updated paths
     async fn process_batch_created(&mut self, paths: &[PathBuf]) -> Result<()> {
         info!("Plex: Processing batch of {} changed paths", paths.len());
@@ -325,155 +465,6 @@ impl PlexNotifier {
         }
 
         Ok(())
-    }
-
-    /// Get cached sections or fetch from API
-    async fn get_sections_cache(&self) -> Result<Vec<PlexDirectory>> {
-        info!("Plex: Getting sections from cache or API...");
-        self.sections_cache.get_or_fetch(|| async {
-            self.fetch_sections().await
-        }).await
-    }
-
-    /// Fetch all library sections from Plex API
-    async fn fetch_sections(&self) -> Result<Vec<PlexDirectory>> {
-        let url = &self.config.fetch_sections_url;
-        debug!("Plex: Fetching library sections");
-
-        let response = self.client
-            .get(url)
-            .header("Accept", "application/json")
-            .send()
-            .await
-            .context("Failed to fetch library sections from Plex API")?;
-
-        let body = response
-            .text()
-            .await
-            .context("Failed to read Plex API response body")?;
-
-        let response: PlexSectionsResponse = serde_json::from_str(&body)
-            .context("Failed to parse Plex sections response")?;
-
-        let sections = response.media_container.directories.unwrap_or_default();
-
-        for section in &sections {
-            debug!("Plex: Section '{}' (key={}, type={})", section.title, section.key, section.section_type);
-        }
-
-        Ok(sections)
-    }
-
-    /// Find which library section contains a given path
-    async fn find_section_for_path(&self, path: &Path) -> Result<Option<String>> {
-        let sections = self.get_sections_cache().await?;
-
-        let path_str = path.to_string_lossy();
-        let components: Vec<&str> = path_str.split('/').collect();
-
-        // Common Plex library names
-        let common_sections = ["Movies", "TV Shows", "TV", "Television", "Music", "Photos", "Home Videos"];
-
-        // Check if any path component matches a known section
-        for component in &components {
-            // Try exact match
-            for section in &sections {
-                if section.title == *component {
-                    debug!("Plex: Matched section '{}' for path {:?}", section.title, path);
-                    return Ok(Some(section.key.clone()));
-                }
-            }
-
-            // Try case-insensitive match against common sections
-            for section_name in &common_sections {
-                if component.eq_ignore_ascii_case(section_name) {
-                    for section in &sections {
-                        if section.title.eq_ignore_ascii_case(section_name) {
-                            debug!("Plex: Matched section '{}' (case-insensitive) for path {:?}",
-                                   section.title, path);
-                            return Ok(Some(section.key.clone()));
-                        }
-                    }
-                }
-            }
-        }
-
-        debug!("Plex: No specific section found for {:?}", path);
-        Ok(None)
-    }
-
-    /// Refresh a specific path within a library section
-    async fn refresh_path_in_section(&self, section_key: &str, path: &Path) -> Result<()> {
-        // section_key and path vary per call; base URL and token are pre-built
-        let path_str = path.to_string_lossy();
-        let url = format!(
-            "{}{}refresh?path={}&X-Plex-Token={}",
-            self.config.section_refresh_base,
-            section_key,
-            urlencoding::encode(&path_str),
-            self.config.token
-        );
-
-        info!("Plex: [TARGETED] Refreshing path {:?} in section {}", path, section_key);
-
-        let description = format!("path refresh in section {}", section_key);
-        post_with_retry(
-            &self.client,
-            &url,
-            &description,
-            "Plex",
-            self.config.max_retries,
-            self.config.retry_delay_ms,
-        )
-        .await
-        .context("Failed to refresh path in Plex section")?;
-
-        info!("Plex: [TARGETED] Successfully refreshed path in section {}", section_key);
-
-        Ok(())
-    }
-
-    /// Trigger a full library refresh (fallback)
-    async fn refresh_library(&self) -> Result<()> {
-        info!("Plex: [FALLBACK] Starting full library scan...");
-
-        post_with_retry(
-            &self.client,
-            &self.config.full_library_url,
-            "full library scan",
-            "Plex",
-            self.config.max_retries,
-            self.config.retry_delay_ms,
-        )
-        .await?;
-
-        info!("Plex: [FALLBACK] Full library scan triggered successfully");
-
-        Ok(())
-    }
-}
-
-/// Glue to plug `PlexNotifier` into the shared `run_debounce_loop`. The actual batch
-/// logic stays in the inherent impl above; this just exposes it through the trait and
-/// projects the right per-server metrics counter.
-#[async_trait::async_trait]
-impl BatchProcessor for PlexNotifier {
-    fn server_name(&self) -> &str {
-        "Plex"
-    }
-
-    fn increment_notification_counter(&self) {
-        if let Some(m) = &self.metrics {
-            m.plex_notifications.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    async fn process_batch_created(&mut self, paths: &[PathBuf]) -> Result<()> {
-        PlexNotifier::process_batch_created(self, paths).await
-    }
-
-    async fn process_batch_deleted(&mut self, paths: &[PathBuf]) -> Result<()> {
-        PlexNotifier::process_batch_deleted(self, paths).await
     }
 }
 

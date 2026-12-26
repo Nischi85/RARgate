@@ -247,218 +247,6 @@ impl EmbyNotifier {
         run_debounce_loop(self, receiver, debounce_duration).await;
     }
 
-    /// Process a batch of created/updated paths
-    async fn process_batch_created(&mut self, paths: &[PathBuf]) -> Result<()> {
-        let server_name = self.config.server_name;
-
-        // Get or refresh the items cache
-        let items = self.get_items_cache().await?;
-
-        // Find matching items using shared logic
-        let items_to_refresh = process_batch_emby_style(
-            server_name,
-            paths,
-            &self.config.path_mapping,
-            &items,
-            |item| item.path.as_ref(),
-            |item| &item.id,
-        ).await;
-
-        if items_to_refresh.is_empty() {
-            // No matching items found - try parent container refresh, then path-based notification
-            use crate::media_notifier_common::{filter_existing_paths, get_target_dirs, translate_path};
-
-            let existing_paths = filter_existing_paths(paths);
-            let target_dirs = get_target_dirs(&existing_paths);
-
-            if target_dirs.is_empty() {
-                debug!("{}: All paths were filtered out (no existing paths), skipping", server_name);
-                return Ok(());
-            }
-
-            // Try to find parent containers (Season/Series folders) to refresh
-            let parent_items = self.find_parent_items(&target_dirs, &items);
-
-            if !parent_items.is_empty() {
-                info!("{}: Refreshing {} parent container(s) for new content",
-                      server_name, parent_items.len());
-                let mut any_success = false;
-                for (item_id, item) in &parent_items {
-                    let item_name = item.name.as_deref().unwrap_or("Unknown");
-                    let item_type = item.item_type.as_deref().unwrap_or("Unknown");
-                    if let Err(e) = self.refresh_item(item_id, item_name, item_type).await {
-                        error!("{}: Failed to refresh parent {} ({}): {}",
-                               server_name, item_id, item_name, e);
-                    } else {
-                        any_success = true;
-                    }
-                }
-                if any_success {
-                    self.items_cache.invalidate().await;
-                }
-                return Ok(());
-            }
-
-            // No parent item found either (genuinely new content, no existing sibling
-            // under this library to match against) — resolve the owning library itself
-            // via /Library/VirtualFolders. Libraries with EnableRealtimeMonitor on get
-            // the cheap path-based notification, scoped to just the new item's own path
-            // (Emby actually picks these up when that setting is on); everything else
-            // gets the reliable whole-library refresh, since the path-based notification
-            // always reports success but has been observed to silently do nothing for a
-            // library where that setting is off.
-            let virtual_folders = match self.get_virtual_folders_cache().await {
-                Ok(f) => f,
-                Err(e) => {
-                    warn!("{}: Failed to fetch virtual folders: {}", server_name, e);
-                    Vec::new()
-                }
-            };
-
-            let mut container_paths: Vec<PathBuf> = Vec::new();
-            let mut monitor_on_paths: Vec<(PathBuf, String)> = Vec::new();
-            let mut libraries_to_refresh: HashSet<String> = HashSet::new();
-            for dir in &target_dirs {
-                let container_path = translate_path(dir, &self.config.path_mapping, server_name);
-                match find_library_for_path(&container_path, &virtual_folders) {
-                    Some((library_id, true)) => monitor_on_paths.push((container_path, library_id)),
-                    Some((library_id, false)) => { libraries_to_refresh.insert(library_id); }
-                    None => container_paths.push(container_path),
-                }
-            }
-
-            if !monitor_on_paths.is_empty() {
-                let paths: Vec<PathBuf> = monitor_on_paths.iter().map(|(p, _)| p.clone()).collect();
-                info!("{}: Notifying {} new path(s) directly (owning librar{} has real-time monitoring on)",
-                      server_name, paths.len(), if paths.len() == 1 { "y" } else { "ies" });
-                if let Err(e) = self.notify_media_updated(&paths, "Created").await {
-                    error!("{}: Targeted path notification failed, falling back to library refresh: {}",
-                           server_name, e);
-                    for (_, library_id) in &monitor_on_paths {
-                        libraries_to_refresh.insert(library_id.clone());
-                    }
-                } else {
-                    self.items_cache.invalidate().await;
-                    if let Some(m) = &self.metrics {
-                        m.emby_targeted_new_content_notifies.fetch_add(paths.len() as u64, Ordering::Relaxed);
-                    }
-                }
-            }
-
-            if !libraries_to_refresh.is_empty() {
-                info!("{}: Refreshing {} owning librar{} for new content",
-                      server_name, libraries_to_refresh.len(),
-                      if libraries_to_refresh.len() == 1 { "y" } else { "ies" });
-                for library_id in &libraries_to_refresh {
-                    if let Err(e) = self.refresh_item(library_id, "Library", "CollectionFolder").await {
-                        error!("{}: Failed to refresh library {}: {}", server_name, library_id, e);
-                    }
-                }
-                self.items_cache.invalidate().await;
-            }
-
-            if container_paths.is_empty() {
-                return Ok(());
-            }
-
-            // Remaining paths matched no known library either — fall back to
-            // path-based notification.
-            info!("{}: No matching items, parents, or libraries found - using path-based notification for {} paths",
-                  server_name, container_paths.len());
-
-            for path in &container_paths {
-                debug!("{}:   Notifying path: {}", server_name, path.display());
-            }
-
-            // Use path-based notification instead of full library scan
-            if let Err(e) = self.notify_media_updated(&container_paths, "Created").await {
-                error!("{}: Path-based notification failed: {}", server_name, e);
-
-                // Fall back to full library scan only if path-based notification fails
-                // and fallback is enabled, subject to optional cooldown
-                if self.config.fallback_full_refresh {
-                    let cooldown_ok = self.config.full_refresh_cooldown_secs.is_none_or(|secs| {
-                        self.last_full_refresh
-                            .map(|t| t.elapsed().as_secs() >= secs)
-                            .unwrap_or(true)
-                    });
-                    if cooldown_ok {
-                        warn!("{}: [FALLBACK] Path-based notification failed, triggering full library scan", server_name);
-                        if let Err(e) = self.refresh_library().await {
-                            error!("{}: [FALLBACK] Full library refresh failed: {}", server_name, e);
-                        } else {
-                            self.last_full_refresh = Some(Instant::now());
-                            if let Some(m) = &self.metrics {
-                                m.emby_full_refreshes.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    } else {
-                        warn!("{}: [FALLBACK] Full library refresh suppressed by cooldown ({}s remaining)",
-                              server_name,
-                              self.config.full_refresh_cooldown_secs.unwrap_or(0)
-                                  .saturating_sub(self.last_full_refresh.map(|t| t.elapsed().as_secs()).unwrap_or(0)));
-                        if let Some(m) = &self.metrics {
-                            m.full_refresh_cooldown_skips.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                }
-            }
-
-            return Ok(());
-        }
-
-        info!("{}: Triggering refresh for {} items", server_name, items_to_refresh.len());
-
-        // Trigger refresh for each item
-        let mut any_success = false;
-        for (item_id, item) in &items_to_refresh {
-            let item_name = item.name.as_deref().unwrap_or("Unknown");
-            let item_type = item.item_type.as_deref().unwrap_or("Unknown");
-            if let Err(e) = self.refresh_item(item_id, item_name, item_type).await {
-                error!("{}: Failed to refresh item {} ({}): {}", server_name, item_id, item_name, e);
-            } else {
-                any_success = true;
-            }
-        }
-
-        // Invalidate cache after successful refreshes to stay in sync with library changes
-        if any_success {
-            self.items_cache.invalidate().await;
-            debug!("{}: Cache invalidated after successful item refresh", server_name);
-        }
-
-        Ok(())
-    }
-
-    /// Process a batch of deleted paths — notify Emby/Jellyfin with UpdateType "Deleted"
-    async fn process_batch_deleted(&mut self, paths: &[PathBuf]) -> Result<()> {
-        let server_name = self.config.server_name;
-        info!("{}: Processing deletion batch of {} path(s)", server_name, paths.len());
-
-        // Deleted paths no longer exist on disk — do NOT call filter_existing_paths.
-        // Translate host paths to container paths and notify with "Deleted" update type.
-        use crate::media_notifier_common::translate_path;
-
-        let container_paths: Vec<PathBuf> = paths
-            .iter()
-            .map(|p| translate_path(p, &self.config.path_mapping, server_name))
-            .collect();
-
-        for path in &container_paths {
-            debug!("{}: [DELETE] Notifying deleted path: {}", server_name, path.display());
-        }
-
-        if let Err(e) = self.notify_media_updated(&container_paths, "Deleted").await {
-            error!("{}: [DELETE] Deletion notification failed: {}", server_name, e);
-            // Do not fall back to full library scan — it cannot remove items from the library
-        }
-
-        // Invalidate cache so deleted items are not matched in future batches
-        self.items_cache.invalidate().await;
-
-        Ok(())
-    }
-
     /// Find parent container items (Season, Series folders) for paths with no direct match.
     /// Walks up the directory tree from each changed path and checks if any cached Emby item
     /// has a matching path, enabling targeted refresh of the parent to discover new children.
@@ -710,8 +498,7 @@ impl EmbyNotifier {
 }
 
 /// Glue to plug `EmbyNotifier` into the shared `run_debounce_loop`. The actual batch
-/// logic stays in the inherent impl above; this just exposes it through the trait and
-/// projects the right per-server metrics counter.
+/// logic lives here; helpers it uses stay in the inherent impl above.
 #[async_trait::async_trait]
 impl BatchProcessor for EmbyNotifier {
     fn server_name(&self) -> &str {
@@ -724,12 +511,216 @@ impl BatchProcessor for EmbyNotifier {
         }
     }
 
+    /// Process a batch of created/updated paths
     async fn process_batch_created(&mut self, paths: &[PathBuf]) -> Result<()> {
-        EmbyNotifier::process_batch_created(self, paths).await
+        let server_name = self.config.server_name;
+
+        // Get or refresh the items cache
+        let items = self.get_items_cache().await?;
+
+        // Find matching items using shared logic
+        let items_to_refresh = process_batch_emby_style(
+            server_name,
+            paths,
+            &self.config.path_mapping,
+            &items,
+            |item| item.path.as_ref(),
+            |item| &item.id,
+        ).await;
+
+        if items_to_refresh.is_empty() {
+            // No matching items found - try parent container refresh, then path-based notification
+            use crate::media_notifier_common::{filter_existing_paths, get_target_dirs, translate_path};
+
+            let existing_paths = filter_existing_paths(paths);
+            let target_dirs = get_target_dirs(&existing_paths);
+
+            if target_dirs.is_empty() {
+                debug!("{}: All paths were filtered out (no existing paths), skipping", server_name);
+                return Ok(());
+            }
+
+            // Try to find parent containers (Season/Series folders) to refresh
+            let parent_items = self.find_parent_items(&target_dirs, &items);
+
+            if !parent_items.is_empty() {
+                info!("{}: Refreshing {} parent container(s) for new content",
+                      server_name, parent_items.len());
+                let mut any_success = false;
+                for (item_id, item) in &parent_items {
+                    let item_name = item.name.as_deref().unwrap_or("Unknown");
+                    let item_type = item.item_type.as_deref().unwrap_or("Unknown");
+                    if let Err(e) = self.refresh_item(item_id, item_name, item_type).await {
+                        error!("{}: Failed to refresh parent {} ({}): {}",
+                               server_name, item_id, item_name, e);
+                    } else {
+                        any_success = true;
+                    }
+                }
+                if any_success {
+                    self.items_cache.invalidate().await;
+                }
+                return Ok(());
+            }
+
+            // No parent item found either (genuinely new content, no existing sibling
+            // under this library to match against) — resolve the owning library itself
+            // via /Library/VirtualFolders. Libraries with EnableRealtimeMonitor on get
+            // the cheap path-based notification, scoped to just the new item's own path
+            // (Emby actually picks these up when that setting is on); everything else
+            // gets the reliable whole-library refresh, since the path-based notification
+            // always reports success but has been observed to silently do nothing for a
+            // library where that setting is off.
+            let virtual_folders = match self.get_virtual_folders_cache().await {
+                Ok(f) => f,
+                Err(e) => {
+                    warn!("{}: Failed to fetch virtual folders: {}", server_name, e);
+                    Vec::new()
+                }
+            };
+
+            let mut container_paths: Vec<PathBuf> = Vec::new();
+            let mut monitor_on_paths: Vec<(PathBuf, String)> = Vec::new();
+            let mut libraries_to_refresh: HashSet<String> = HashSet::new();
+            for dir in &target_dirs {
+                let container_path = translate_path(dir, &self.config.path_mapping, server_name);
+                match find_library_for_path(&container_path, &virtual_folders) {
+                    Some((library_id, true)) => monitor_on_paths.push((container_path, library_id)),
+                    Some((library_id, false)) => { libraries_to_refresh.insert(library_id); }
+                    None => container_paths.push(container_path),
+                }
+            }
+
+            if !monitor_on_paths.is_empty() {
+                let paths: Vec<PathBuf> = monitor_on_paths.iter().map(|(p, _)| p.clone()).collect();
+                info!("{}: Notifying {} new path(s) directly (owning librar{} has real-time monitoring on)",
+                      server_name, paths.len(), if paths.len() == 1 { "y" } else { "ies" });
+                if let Err(e) = self.notify_media_updated(&paths, "Created").await {
+                    error!("{}: Targeted path notification failed, falling back to library refresh: {}",
+                           server_name, e);
+                    for (_, library_id) in &monitor_on_paths {
+                        libraries_to_refresh.insert(library_id.clone());
+                    }
+                } else {
+                    self.items_cache.invalidate().await;
+                    if let Some(m) = &self.metrics {
+                        m.emby_targeted_new_content_notifies.fetch_add(paths.len() as u64, Ordering::Relaxed);
+                    }
+                }
+            }
+
+            if !libraries_to_refresh.is_empty() {
+                info!("{}: Refreshing {} owning librar{} for new content",
+                      server_name, libraries_to_refresh.len(),
+                      if libraries_to_refresh.len() == 1 { "y" } else { "ies" });
+                for library_id in &libraries_to_refresh {
+                    if let Err(e) = self.refresh_item(library_id, "Library", "CollectionFolder").await {
+                        error!("{}: Failed to refresh library {}: {}", server_name, library_id, e);
+                    }
+                }
+                self.items_cache.invalidate().await;
+            }
+
+            if container_paths.is_empty() {
+                return Ok(());
+            }
+
+            // Remaining paths matched no known library either — fall back to
+            // path-based notification.
+            info!("{}: No matching items, parents, or libraries found - using path-based notification for {} paths",
+                  server_name, container_paths.len());
+
+            for path in &container_paths {
+                debug!("{}:   Notifying path: {}", server_name, path.display());
+            }
+
+            // Use path-based notification instead of full library scan
+            if let Err(e) = self.notify_media_updated(&container_paths, "Created").await {
+                error!("{}: Path-based notification failed: {}", server_name, e);
+
+                // Fall back to full library scan only if path-based notification fails
+                // and fallback is enabled, subject to optional cooldown
+                if self.config.fallback_full_refresh {
+                    let cooldown_ok = self.config.full_refresh_cooldown_secs.is_none_or(|secs| {
+                        self.last_full_refresh
+                            .map(|t| t.elapsed().as_secs() >= secs)
+                            .unwrap_or(true)
+                    });
+                    if cooldown_ok {
+                        warn!("{}: [FALLBACK] Path-based notification failed, triggering full library scan", server_name);
+                        if let Err(e) = self.refresh_library().await {
+                            error!("{}: [FALLBACK] Full library refresh failed: {}", server_name, e);
+                        } else {
+                            self.last_full_refresh = Some(Instant::now());
+                            if let Some(m) = &self.metrics {
+                                m.emby_full_refreshes.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    } else {
+                        warn!("{}: [FALLBACK] Full library refresh suppressed by cooldown ({}s remaining)",
+                              server_name,
+                              self.config.full_refresh_cooldown_secs.unwrap_or(0)
+                                  .saturating_sub(self.last_full_refresh.map(|t| t.elapsed().as_secs()).unwrap_or(0)));
+                        if let Some(m) = &self.metrics {
+                            m.full_refresh_cooldown_skips.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+
+            return Ok(());
+        }
+
+        info!("{}: Triggering refresh for {} items", server_name, items_to_refresh.len());
+
+        // Trigger refresh for each item
+        let mut any_success = false;
+        for (item_id, item) in &items_to_refresh {
+            let item_name = item.name.as_deref().unwrap_or("Unknown");
+            let item_type = item.item_type.as_deref().unwrap_or("Unknown");
+            if let Err(e) = self.refresh_item(item_id, item_name, item_type).await {
+                error!("{}: Failed to refresh item {} ({}): {}", server_name, item_id, item_name, e);
+            } else {
+                any_success = true;
+            }
+        }
+
+        // Invalidate cache after successful refreshes to stay in sync with library changes
+        if any_success {
+            self.items_cache.invalidate().await;
+            debug!("{}: Cache invalidated after successful item refresh", server_name);
+        }
+
+        Ok(())
     }
 
+    /// Process a batch of deleted paths — notify Emby/Jellyfin with UpdateType "Deleted"
     async fn process_batch_deleted(&mut self, paths: &[PathBuf]) -> Result<()> {
-        EmbyNotifier::process_batch_deleted(self, paths).await
+        let server_name = self.config.server_name;
+        info!("{}: Processing deletion batch of {} path(s)", server_name, paths.len());
+
+        // Deleted paths no longer exist on disk — do NOT call filter_existing_paths.
+        // Translate host paths to container paths and notify with "Deleted" update type.
+        use crate::media_notifier_common::translate_path;
+
+        let container_paths: Vec<PathBuf> = paths
+            .iter()
+            .map(|p| translate_path(p, &self.config.path_mapping, server_name))
+            .collect();
+
+        for path in &container_paths {
+            debug!("{}: [DELETE] Notifying deleted path: {}", server_name, path.display());
+        }
+
+        if let Err(e) = self.notify_media_updated(&container_paths, "Deleted").await {
+            error!("{}: [DELETE] Deletion notification failed: {}", server_name, e);
+            // Do not fall back to full library scan — it cannot remove items from the library
+        }
+
+        // Invalidate cache so deleted items are not matched in future batches
+        self.items_cache.invalidate().await;
+
+        Ok(())
     }
 }
 
