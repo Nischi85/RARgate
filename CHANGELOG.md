@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.7.1
+
+- `disc_images: dvd` with embedded subtitles: each title's `.vob` now opens with one
+  empty subtitle per subtitle stream it uses, timed at its start. Media servers list
+  a file's streams from a quick look at its beginning, so a disc whose first subtitle
+  comes late (Elvis By The Presleys, disc 1) showed no subtitles at all. The streams
+  are now listed in the disc's own order. Scans saved by v1.7.0 are redone once (a
+  few seconds per disc) to record where each title's timeline starts.
+
 ## v1.7.0
 
 - New option `filters.disc_images` (default off). With `dvd`, a DVD-Video `.iso`/`.img`

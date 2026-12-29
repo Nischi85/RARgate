@@ -121,8 +121,13 @@ fn files_for(
         let scan = scans.get(&t.key()).unwrap_or(&empty);
         let base = dvd::title_stem(stem(name), n);
         if !external_subs {
-            let keep_subs = Scan { packs: Vec::new(), jumps: scan.jumps.clone() };
-            out.push((format!("{base}.vob"), vf(dvd::vob_pieces(t, &keep_subs, 0))));
+            let keep_subs = Scan { packs: Vec::new(), jumps: scan.jumps.clone(), origin: scan.origin };
+            let mut pieces = dvd::vob_pieces(t, &keep_subs, 0);
+            let heads = dvd::subtitle_announcements(scan);
+            if !heads.is_empty() {
+                pieces.insert(0, Piece::Mem(heads));
+            }
+            out.push((format!("{base}.vob"), vf(pieces)));
             continue;
         }
         out.push((format!("{base}.vob"), vf(dvd::vob_pieces(t, scan, 0))));
@@ -226,7 +231,7 @@ impl DiscViews {
         let saved = std::fs::read(&cache_file)
             .ok()
             .and_then(|b| serde_json::from_slice::<HashMap<String, Scan>>(&b).ok())
-            .filter(|s| titles.iter().all(|t| s.contains_key(&t.key())));
+            .filter(|s| titles.iter().all(|t| s.get(&t.key()).is_some_and(|x| x.origin.is_some())));
         if let Some(scans) = saved {
             let files = files_for(&c.name, &c.real, &titles, &scans, self.external_subs);
             info!("Disc image converted: {} ({} titles, {} files)", c.real.display(), titles.len(), files.len());

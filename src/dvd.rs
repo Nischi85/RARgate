@@ -214,6 +214,10 @@ pub struct Scan {
     pub packs: Vec<SubPack>,
     #[serde(default)]
     pub jumps: Vec<Jump>,
+    /// Start PTM of the title's first VOBU, where its timeline begins (`None` in
+    /// scans saved before v1.7.1, which are redone).
+    #[serde(default)]
+    pub origin: Option<u64>,
 }
 
 fn be16(b: &[u8], at: usize) -> Option<u16> {
@@ -509,7 +513,8 @@ impl Scanner {
     }
 
     pub fn finish(self) -> Scan {
-        Scan { packs: self.packs, jumps: self.jumps }
+        let origin = self.seg_ptm.map(|_| self.origin);
+        Scan { packs: self.packs, jumps: self.jumps, origin }
     }
 }
 
@@ -601,6 +606,39 @@ pub fn vob_pieces(title: &Title, scan: &Scan, part: usize) -> Vec<Piece> {
         index += count;
     }
     pieces
+}
+
+/// Packs to put in front of a title that keeps its subtitles: one empty subtitle
+/// per stream the title uses, timed at its start. Media servers list a file's
+/// streams from a quick look at its beginning; a disc whose first subtitle comes
+/// late would otherwise show none. The streams come in id order, which is the
+/// disc's own order.
+pub fn subtitle_announcements(scan: &Scan) -> Vec<u8> {
+    let Some(origin) = scan.origin else { return Vec::new() };
+    let mut ids: Vec<u8> = scan.packs.iter().map(|p| p.id).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let mut out = Vec::with_capacity(ids.len() * PACK);
+    for id in ids {
+        // MPEG-2 pack header, clock 0, 10.08 Mbit/s, no stuffing.
+        let mut p = vec![0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0x01, 0x89, 0xC3, 0xF8];
+        // A subpicture unit with no picture: one control sequence that only
+        // ends the display.
+        let spu = [0, 10, 0, 4, 0, 0, 0, 4, 0x02, 0xFF];
+        let mut ts = [0x21, 0, 1, 0, 1];
+        put_ts(&mut ts, origin);
+        let pes_len = 3 + 5 + 1 + spu.len();
+        p.extend_from_slice(&[0, 0, 1, 0xBD, 0, pes_len as u8, 0x81, 0x80, 5]);
+        p.extend_from_slice(&ts);
+        p.push(id);
+        p.extend_from_slice(&spu);
+        let fill = PACK - p.len() - 6;
+        p.extend_from_slice(&[0, 0, 1, 0xBE]);
+        p.extend_from_slice(&(fill as u16).to_be_bytes());
+        p.resize(PACK, 0xFF);
+        out.extend_from_slice(&p);
+    }
+    out
 }
 
 /// One subtitle stream as a VobSub pair.
@@ -761,6 +799,8 @@ mod tests {
         assert_eq!(scan.packs[0].at, 14 + 9 + 5);
         // Shifted, PTM 900 000 continues at 1 s + 2 s played = 270 000.
         assert_eq!(scan.jumps, vec![Jump { index: 5, shift: 270_000 - 900_000 }]);
+        assert_eq!(scan.origin, Some(90_000));
+        assert_eq!(Scanner::new(&[]).finish().origin, None, "no navigation pack seen");
     }
 
     #[test]
@@ -843,6 +883,7 @@ mod tests {
                 SubPack { index: 5, id: 0x20, at: 23, ms: Some(1) },
             ],
             jumps: Vec::new(),
+            origin: None,
         };
         let s = SECTOR;
         let pad = |shift| PackEdit { kind: EditKind::Pad, shift };
@@ -859,7 +900,7 @@ mod tests {
         ]);
 
         // A restart at title pack 3 shifts everything from there, pads included.
-        let jumped = Scan { jumps: vec![Jump { index: 3, shift: -9 }], ..scan };
+        let jumped = Scan { jumps: vec![Jump { index: 3, shift: -9 }], ..scan.clone() };
         let keep = PackEdit { kind: EditKind::Keep, shift: -9 };
         assert_eq!(vob_pieces(&t, &jumped, 0), vec![
             Piece::Part { part: 0, offset: 10 * s, len: s },
@@ -885,6 +926,7 @@ mod tests {
                 p(7, 0x23, None), // no complete subtitle: skipped
             ],
             jumps: Vec::new(),
+            origin: None,
         };
         let files = sub_files(&t, &scan, 0);
         let names: Vec<&str> = files.iter().map(|f| f.suffix.as_str()).collect();
@@ -918,6 +960,29 @@ mod tests {
         ]);
         let pgcs: Vec<u32> = chosen.iter().map(|t| t.pgc).collect();
         assert_eq!(pgcs, vec![2, 4]);
+    }
+
+    #[test]
+    fn announcements_open_each_subtitle_stream_at_the_start() {
+        let p = |index, id| SubPack { index, id, at: 23, ms: Some(1) };
+        let scan = Scan { packs: vec![p(900, 0x22), p(950, 0x20), p(990, 0x22)], jumps: Vec::new(), origin: Some(90_000) };
+        let packs = subtitle_announcements(&scan);
+        assert_eq!(packs.len(), 2 * PACK, "one pack per stream");
+        // The scanner reads them back as timed subtitles of streams 0x20, 0x22.
+        let mut s = Scanner::new(&[0x20, 0x22]);
+        s.feed(&nav(90_000, 100_000));
+        for pack in packs.chunks(PACK) {
+            assert_eq!(&pack[..4], &[0, 0, 1, 0xBA]);
+            s.feed(pack);
+        }
+        let got: Vec<(u8, Option<u64>)> = s.finish().packs.iter().map(|p| (p.id, p.ms)).collect();
+        assert_eq!(got, vec![(0x20, Some(0)), (0x22, Some(0))]);
+        // A padding packet fills each pack exactly.
+        let pack = &packs[..PACK];
+        let pad_at = 14 + 6 + usize::from(pack[19]);
+        assert_eq!(&pack[pad_at..pad_at + 4], &[0, 0, 1, 0xBE]);
+        assert_eq!(pad_at + 6 + usize::from(u16::from_be_bytes([pack[pad_at + 4], pack[pad_at + 5]])), PACK);
+        assert!(subtitle_announcements(&Scan { origin: None, ..scan }).is_empty());
     }
 
     #[test]
