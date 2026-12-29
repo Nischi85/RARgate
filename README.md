@@ -24,6 +24,9 @@ RARGate adds a filtering and orchestration layer on top of rar2fs: hiding junk f
   servers list as separate, often misidentified movies, can be shown as one movie: as
   `<release>-cd1/-cd2` files the server stacks, or merged into a single `<release>.avi`
   built on the fly with subtitles merged to match. Nothing on disk changes
+- **DVD disc images** (optional) — a DVD `.iso`/`.img`, which media servers can't play,
+  is shown as its main title (`.vob`, subtitles switchable in the player like any) and
+  its extras, all read from the image on the fly
 
 ### Media Server Integration
 - **Emby, Jellyfin, and Plex** — targeted library refresh when files change
@@ -218,6 +221,29 @@ filters:
                              #         index in memory, video read from the parts) with
                              #         per-language .srt merged; other releases → parts
 ```
+
+```yaml
+filters:
+  disc_images: dvd           # DVD-Video .iso/.img images:
+                             #   off (default) show them as they are
+                             #   dvd show <image>.vob (main title with its subtitles) and
+                             #       <image>-extraNN-featurette.vob for other titles
+                             #       over a minute
+  disc_subtitles: embedded   # embedded (default) subtitles stay in the .vob, unnamed
+                             # external <image>.<lang>.idx/.sub per stream, named by
+                             #          language (Emby shows wrong lines after a seek
+                             #          when it burns these in)
+  disc_images_cache: /mnt/cache/appdata/rargate/dvd   # where scans are saved
+                             # (default /var/cache/rargate/dvd: RAM on unRAID)
+```
+
+With `disc_images: dvd`, each image's titles are read once, front to back, to find
+the subtitle packs and any timestamp restarts (some discs restart their clock inside
+a title, which players take for the end). That takes about a minute per disc and runs
+in the background, one disc at a time; the image is shown as it is until then. Images
+stored compressed inside a RAR set (rar2fs can't read those out of order), Blu-ray
+images and titles with camera angles are left as they are. Audio tracks and embedded
+subtitles have no language names: an MPEG program stream has nowhere to put them.
 
 With `parts` or `merge`, the part folders are hidden from listings and protected from
 deletion; files inside them stay readable by their old path. A subtitle written for the

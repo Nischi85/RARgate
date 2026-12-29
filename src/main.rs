@@ -32,6 +32,8 @@ mod config;
 mod filesystem;
 mod cd_stack;
 mod avi_merge;
+mod dvd;
+mod disc_view;
 mod backend;
 mod filtering;
 mod metrics;

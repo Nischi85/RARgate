@@ -113,6 +113,55 @@ pub struct FiltersConfig {
     /// `<release>-cd1.ext`, `<release>-cd2.ext` in the release folder so media servers
     /// stack them; `merge` shows AVI parts as one `<release>.avi` (falls back to `parts`).
     pub flatten_multi_cd: Option<FlattenMultiCd>,
+    /// DVD-Video disc images (see dvd.rs): `off` (default) shows `.iso`/`.img` files
+    /// as they are; `dvd` shows each as its main title `<image>.vob`, VobSub
+    /// subtitles per language and extras, read from the image on the fly.
+    pub disc_images: Option<DiscImages>,
+    /// Folder for `disc_images` scan results (default /var/cache/rargate/dvd, which
+    /// is RAM on unRAID: put it on a disk so a reboot doesn't rescan every disc).
+    pub disc_images_cache: Option<PathBuf>,
+    /// Where `disc_images` puts a DVD's subtitles: `embedded` (default) leaves them
+    /// in the `.vob`, unnamed but always in step; `external` gives one VobSub pair per
+    /// language, named in the player, but Emby burns those in from the start of the
+    /// track after a seek or resume, showing the wrong lines.
+    pub disc_subtitles: Option<DiscSubtitles>,
+}
+
+/// `filters.disc_subtitles`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiscSubtitles {
+    #[default]
+    Embedded,
+    External,
+}
+
+/// `filters.disc_images`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiscImages {
+    #[default]
+    Off,
+    Dvd,
+}
+
+impl<'de> Deserialize<'de> for DiscImages {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Bool(bool),
+            Str(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::Bool(false) => Ok(Self::Off),
+            Raw::Bool(true) => Ok(Self::Dvd),
+            Raw::Str(s) => match s.to_ascii_lowercase().as_str() {
+                "off" | "false" | "no" => Ok(Self::Off),
+                "dvd" | "true" | "yes" => Ok(Self::Dvd),
+                other => Err(serde::de::Error::custom(format!("disc_images: expected off or dvd, got '{other}'"))),
+            },
+        }
+    }
 }
 
 /// `filters.flatten_multi_cd`.

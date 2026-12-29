@@ -252,12 +252,25 @@ fn check_compatible(a: &AviInfo, b: &AviInfo) -> Result<(), String> {
     Ok(())
 }
 
-/// One piece of the merged file.
+/// One piece of a virtual file (merged AVI, or a DVD title in dvd.rs).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Piece {
     Mem(Vec<u8>),
     /// `len` bytes of part `part`, starting at `offset`.
     Part { part: usize, offset: u64, len: u64 },
+    /// `count` MPEG program-stream packs (`dvd::PACK` bytes each) of part `part`
+    /// from `offset`, each changed on the way out (see `dvd::PackEdit`).
+    Packs { part: usize, offset: u64, count: u64, edit: crate::dvd::PackEdit },
+}
+
+impl Piece {
+    pub fn len(&self) -> u64 {
+        match self {
+            Piece::Mem(m) => m.len() as u64,
+            Piece::Part { len, .. } => *len,
+            Piece::Packs { count, .. } => count * crate::dvd::PACK as u64,
+        }
+    }
 }
 
 /// Build the merged file's pieces from the parsed parts (in order).
@@ -471,6 +484,7 @@ mod tests {
             match p {
                 Piece::Mem(m) => out.extend_from_slice(m),
                 Piece::Part { part, offset, len } => out.extend_from_slice(&parts[*part][*offset as usize..(*offset + *len) as usize]),
+                Piece::Packs { .. } => unreachable!("merge makes no packs"),
             }
         }
         out
@@ -552,6 +566,7 @@ mod tests {
                     f.seek(SeekFrom::Start(*offset)).unwrap();
                     std::io::copy(&mut f.take(*len), &mut out).unwrap();
                 }
+                Piece::Packs { .. } => unreachable!("merge makes no packs"),
             }
         }
     }

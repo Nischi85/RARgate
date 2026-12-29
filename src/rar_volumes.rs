@@ -264,6 +264,106 @@ fn rar5_last_volume<R: Read + Seek>(f: &mut R) -> io::Result<Option<bool>> {
     }
 }
 
+/// Is `name` stored uncompressed in a RAR set in `dir`? `Some(false)` when it is
+/// compressed: rar2fs can then only read it front to back, and a read far into the
+/// file returns zeros or fails. `None` if no set's first volume holds a file of that
+/// name (a plain file, or headers we can't read). Reads only the first volumes' headers.
+pub fn stored_in_rar(dir: &Path, name: &str) -> Option<bool> {
+    volume_sets(dir)
+        .ok()?
+        .values()
+        .filter_map(|vols| first_file(vols.get(&0)?).ok().flatten())
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, stored)| stored)
+}
+
+/// The first file block of a RAR volume: (base name, stored uncompressed).
+fn first_file(path: &Path) -> io::Result<Option<(String, bool)>> {
+    let mut f = BufReader::new(File::open(path)?);
+    let mut sig = [0u8; 8];
+    f.read_exact(&mut sig[..7])?;
+    let base = |n: &[u8]| {
+        let n = String::from_utf8_lossy(n);
+        n.rsplit(['/', '\\']).next().unwrap_or_default().to_string()
+    };
+    if &sig[..7] == RAR4_SIG {
+        for _ in 0..32 {
+            let mut head = [0u8; 7];
+            f.read_exact(&mut head)?;
+            let (kind, flags, size) = (head[2], u16_le(&head, 3), usize::from(u16_le(&head, 5)));
+            if size < 7 {
+                return Ok(None);
+            }
+            let mut rest = vec![0u8; size - 7];
+            f.read_exact(&mut rest)?;
+            let block = [&head[..], &rest[..]].concat();
+            if kind == 0x73 && flags & 0x0080 != 0 {
+                return Ok(None); // encrypted headers
+            }
+            if kind == 0x74 {
+                if block.len() < 32 {
+                    return Ok(None);
+                }
+                let name_len = usize::from(u16_le(&block, 26));
+                let at = if flags & 0x0100 != 0 { 40 } else { 32 };
+                let Some(raw) = block.get(at..at + name_len) else { return Ok(None) };
+                // A Unicode name follows the ASCII one after a NUL.
+                let raw = raw.split(|&b| b == 0).next().unwrap_or(raw);
+                return Ok(Some((base(raw), block[25] == 0x30)));
+            }
+            if flags & 0x8000 != 0 && block.len() >= 11 {
+                f.seek(SeekFrom::Current(i64::from(u32_le(&block, 7))))?;
+            }
+        }
+        return Ok(None);
+    }
+    f.read_exact(&mut sig[7..])?;
+    if &sig != RAR5_SIG {
+        return Ok(None);
+    }
+    for _ in 0..32 {
+        let mut crc = [0u8; 4];
+        f.read_exact(&mut crc)?;
+        let size = read_vint(&mut f, &mut Vec::new())?;
+        if size == 0 || size > 2 * 1024 * 1024 {
+            return Ok(None);
+        }
+        let mut h = vec![0u8; size as usize];
+        f.read_exact(&mut h)?;
+        let mut pos = 0;
+        let (Some(kind), Some(flags)) = (vint(&h, &mut pos), vint(&h, &mut pos)) else { return Ok(None) };
+        if flags & 0x0001 != 0 && vint(&h, &mut pos).is_none() {
+            return Ok(None);
+        }
+        let data = if flags & 0x0002 != 0 { vint(&h, &mut pos).unwrap_or(0) } else { 0 };
+        match kind {
+            2 => {
+                let parsed = (|| {
+                    let file_flags = vint(&h, &mut pos)?;
+                    vint(&h, &mut pos)?; // unpacked size
+                    vint(&h, &mut pos)?; // attributes
+                    if file_flags & 0x0002 != 0 {
+                        pos += 4; // mtime
+                    }
+                    if file_flags & 0x0004 != 0 {
+                        pos += 4; // data CRC
+                    }
+                    let comp = vint(&h, &mut pos)?;
+                    vint(&h, &mut pos)?; // host OS
+                    let name_len = vint(&h, &mut pos)? as usize;
+                    let name = h.get(pos..pos + name_len)?;
+                    Some((base(name), (comp >> 7) & 7 == 0))
+                })();
+                return Ok(parsed);
+            }
+            4 => return Ok(None), // encrypted headers
+            _ => {}
+        }
+        f.seek(SeekFrom::Current(i64::try_from(data).map_err(io::Error::other)?))?;
+    }
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +510,41 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         write(d.path(), "movie.mkv", b"x");
         assert!(!sets_complete(d.path()));
+    }
+
+    #[test]
+    fn stored_or_compressed_rar4() {
+        let d = tempfile::tempdir().unwrap();
+        // marker (7) + main header (13): the file block starts at 20, method at +25.
+        let mut stored = rar4(false, false, Some(false));
+        stored[20 + 25] = 0x30;
+        let mut packed = stored.clone();
+        packed[20 + 25] = 0x33;
+        write(d.path(), "a.rar", &stored);
+        assert_eq!(stored_in_rar(d.path(), "X"), Some(true), "name compared case-insensitively");
+        assert_eq!(stored_in_rar(d.path(), "other.img"), None);
+        write(d.path(), "a.rar", &packed);
+        assert_eq!(stored_in_rar(d.path(), "x"), Some(false));
+    }
+
+    #[test]
+    fn stored_or_compressed_rar5() {
+        let d = tempfile::tempdir().unwrap();
+        let file = |method: u8| {
+            let mut v = RAR5_SIG.to_vec();
+            v.extend_from_slice(&[0, 0, 0, 0, 3, 1, 0, 0]); // main header
+            // type 2, data, 4 data bytes, file flags 0, size 4, attr 0, compression
+            // info (method << 7, as a vint), host OS 0, a 5-byte name.
+            let comp = u16::from(method) << 7;
+            let body = [2, 0x02, 4, 0, 4, 0, 0x80 | (comp & 0x7F) as u8, (comp >> 7) as u8, 0, 5, b'd', b'/', b'x', b'.', b'i'];
+            v.extend_from_slice(&[0, 0, 0, 0, body.len() as u8]);
+            v.extend_from_slice(&body);
+            v.extend_from_slice(b"DATA");
+            v
+        };
+        write(d.path(), "a.rar", &file(0));
+        assert_eq!(stored_in_rar(d.path(), "x.i"), Some(true), "directory part of the name dropped");
+        write(d.path(), "a.rar", &file(3));
+        assert_eq!(stored_in_rar(d.path(), "x.i"), Some(false));
     }
 }

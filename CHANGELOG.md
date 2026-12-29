@@ -1,5 +1,39 @@
 # Changelog
 
+## v1.7.0
+
+- New option `filters.disc_images` (default off). With `dvd`, a DVD-Video `.iso`/`.img`
+  image, which Emby, Jellyfin and Plex can't play, is hidden and shown as files read
+  from it on the fly:
+  - `<image>.vob`: the main (longest) title, its cells in play order, with the
+    disc's subtitle streams, which the viewer turns on and off as usual;
+  - `<image>-extraNN-featurette.vob`: other titles over a minute that aren't part of
+    the main title, filed under the movie's extras.
+
+  Where a disc restarts its timestamps inside a title (players and ffmpeg take that
+  for the end of the video), the timestamps after the restart are shifted to continue
+  the timeline. Two images named `-cd1`/`-cd2` give `-cd1.vob`/`-cd2.vob`, which the
+  server stacks as one movie.
+- `filters.disc_subtitles: external` moves the subtitles out of the `.vob` into one
+  VobSub pair (`<image>.<lang>.idx` + `.sub`) per stream, so the server lists them by
+  language (a track with only a few subtitles in a long title is named
+  `.<lang>.forced`, a second one in the same language `.2.<lang>`). The default,
+  `embedded`, leaves them in the `.vob`, where they have no language names: an MPEG
+  program stream has nowhere to put them. External is not the default because Emby,
+  burning picture subtitles into the video after a seek or resume, reads an external
+  track from its start and shows the wrong lines.
+- Each image is read once, front to back, to find its subtitle packs and timestamp
+  restarts: about a minute per disc, in the background, one disc at a time; the image
+  is shown as it is until then. The result is saved in `filters.disc_images_cache`
+  (default `/var/cache/rargate/dvd`, which is RAM on unRAID), so a restart doesn't read
+  the disc again.
+- Left as they are: images stored compressed in their RAR set (rar2fs can only read
+  those front to back; a read further in returns zeros or fails), Blu-ray images (no
+  ISO 9660 file system) and titles with camera angles. The image behind the virtual
+  files can't be deleted or changed through the mount.
+- Reads of virtual files find their first piece by binary search instead of a scan, as
+  a DVD title is made of tens of thousands of pieces.
+
 ## v1.6.1
 
 - `deploy/userscripts-shutdown.sh` takes the overlay path from `merged_directory` in

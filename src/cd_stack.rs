@@ -35,6 +35,8 @@ use crate::avi_merge::Piece;
 #[derive(Debug)]
 pub struct VirtualFile {
     pub pieces: Vec<Piece>,
+    /// Where each piece starts in the file (same order as `pieces`).
+    starts: Vec<u64>,
     pub size: u64,
     /// Mount-relative real paths that `Piece::Part` indexes into.
     pub parts: Vec<PathBuf>,
@@ -44,14 +46,13 @@ pub struct VirtualFile {
 
 impl VirtualFile {
     pub fn new(pieces: Vec<Piece>, parts: Vec<PathBuf>, stat_path: PathBuf) -> Self {
-        let size = pieces
-            .iter()
-            .map(|p| match p {
-                Piece::Mem(m) => m.len() as u64,
-                Piece::Part { len, .. } => *len,
-            })
-            .sum();
-        Self { pieces, size, parts, stat_path }
+        let mut starts = Vec::with_capacity(pieces.len());
+        let mut size = 0u64;
+        for p in &pieces {
+            starts.push(size);
+            size += p.len();
+        }
+        Self { pieces, starts, size, parts, stat_path }
     }
 
     /// Read up to `size` bytes at `offset`. `read_part(part, offset, buf)` must fill
@@ -64,12 +65,13 @@ impl VirtualFile {
     ) -> std::io::Result<Vec<u8>> {
         let end = self.size.min(offset.saturating_add(size as u64));
         let mut out = Vec::with_capacity(end.saturating_sub(offset) as usize);
-        let mut start = 0u64;
-        for piece in &self.pieces {
-            let len = match piece {
-                Piece::Mem(m) => m.len() as u64,
-                Piece::Part { len, .. } => *len,
-            };
+        // A DVD title has tens of thousands of pieces: find the first one by search.
+        let first = self.starts.partition_point(|&s| s <= offset).saturating_sub(1);
+        for (piece, &start) in self.pieces[first..].iter().zip(&self.starts[first..]) {
+            if start >= end {
+                break;
+            }
+            let len = piece.len();
             let (lo, hi) = (offset.max(start), end.min(start + len));
             if lo < hi {
                 let (from, n) = (lo - start, (hi - lo) as usize);
@@ -80,11 +82,19 @@ impl VirtualFile {
                         out.resize(at + n, 0);
                         read_part(*part, base + from, &mut out[at..])?;
                     }
+                    Piece::Packs { part, offset: base, edit, .. } => {
+                        // Whole packs only: an edit needs the pack's header.
+                        const P: u64 = crate::dvd::PACK as u64;
+                        let (first, last) = (from / P, (from + n as u64 - 1) / P);
+                        let mut buf = vec![0u8; ((last - first + 1) * P) as usize];
+                        read_part(*part, base + first * P, &mut buf)?;
+                        for pack in buf.chunks_exact_mut(crate::dvd::PACK) {
+                            edit.apply(pack.try_into().expect("whole pack"));
+                        }
+                        let skip = (from - first * P) as usize;
+                        out.extend_from_slice(&buf[skip..skip + n]);
+                    }
                 }
-            }
-            start += len;
-            if start >= end {
-                break;
             }
         }
         Ok(out)

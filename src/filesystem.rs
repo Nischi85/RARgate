@@ -91,6 +91,8 @@ pub struct RarGateFs {
     /// `merge` mode: merged layouts per release, reused while the part files' sizes
     /// and mtimes are unchanged (parsing re-reads each part's index from rar2fs).
     merges: Option<Mutex<MergeCache>>,
+    /// `filters.disc_images: dvd`: DVD images shown as titles and subtitles.
+    discs: Option<Arc<crate::disc_view::DiscViews>>,
 }
 
 /// Release path -> (part files' identity, merged stack or `None` when refused).
@@ -176,6 +178,23 @@ impl RarGateFs {
             info!("Multi-CD flattening enabled (filters.flatten_multi_cd: {:?})", flatten_mode);
         }
 
+        use crate::config::{DiscImages, DiscSubtitles};
+        let disc_mode = config.filters.as_ref().and_then(|f| f.disc_images).unwrap_or_default();
+        let disc_subs = config.filters.as_ref().and_then(|f| f.disc_subtitles).unwrap_or_default();
+        let disc_cache = config
+            .filters
+            .as_ref()
+            .and_then(|f| f.disc_images_cache.clone())
+            .unwrap_or_else(|| PathBuf::from(crate::disc_view::DEFAULT_CACHE_DIR));
+        if disc_mode != DiscImages::Off {
+            info!(
+                "DVD disc images shown as titles (filters.disc_images: {:?}, subtitles {:?}, cache {})",
+                disc_mode,
+                disc_subs,
+                disc_cache.display()
+            );
+        }
+
         Ok((Self {
             backend_path,
             source_path,
@@ -189,6 +208,7 @@ impl RarGateFs {
             recent: Mutex::new(RecentChanges::new(RECENT_CHANGE_TTL)),
             cd_stacks: (flatten_mode != FlattenMultiCd::Off).then(|| Mutex::new(HashMap::new())),
             merges: (flatten_mode == FlattenMultiCd::Merge).then(|| Mutex::new(HashMap::new())),
+            discs: (disc_mode == DiscImages::Dvd).then(|| crate::disc_view::DiscViews::new(disc_cache, disc_subs == DiscSubtitles::External)),
         }, reload_handle))
     }
 
@@ -247,12 +267,57 @@ impl RarGateFs {
         self.cd_stack(parent)?.resolve(name).cloned()
     }
 
-    /// The merged file behind `path` (`merge` mode), if it is one.
+    /// The virtual file behind `path`, if it is one: a merged multi-CD file
+    /// (`merge` mode) or a DVD title or subtitle (`disc_images: dvd`).
     fn virtual_file(&self, path: &Path) -> Option<Arc<crate::cd_stack::VirtualFile>> {
-        match self.cd_entry(path)? {
-            crate::cd_stack::Entry::Virtual(vf) => Some(vf),
-            crate::cd_stack::Entry::Real { .. } => None,
+        if let Some(crate::cd_stack::Entry::Virtual(vf)) = self.cd_entry(path) {
+            return Some(vf);
         }
+        let name = path.file_name()?.to_str()?;
+        if self.discs.is_none() || !crate::disc_view::could_be_virtual(name) {
+            return None;
+        }
+        self.disc_folder(path.parent()?)?.file(name)
+    }
+
+    /// Is `path` a DVD image hidden behind its virtual titles? It stays readable by
+    /// name, but can't be deleted or changed through the mount.
+    fn is_hidden_disc_image(&self, path: &Path) -> bool {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else { return false };
+        self.discs.is_some()
+            && crate::disc_view::is_image(name)
+            && self.disc_folder(parent).is_some_and(|f| f.hides(name))
+    }
+
+    /// The converted DVD images of folder `dir` (see disc_view.rs).
+    fn disc_folder(&self, dir: &Path) -> Option<Arc<crate::disc_view::Folder>> {
+        let discs = self.discs.as_ref()?;
+        discs.folder(dir, || {
+            if self.source_set_incomplete(dir) {
+                return (Vec::new(), Vec::new());
+            }
+            let backend_dir = self.raw_backend_path(dir);
+            let mut names: Vec<String> = {
+                let _permit = self.rar2fs_limiter.acquire();
+                match std::fs::read_dir(&backend_dir) {
+                    Ok(rd) => rd.flatten().filter_map(|e| e.file_name().into_string().ok()).collect(),
+                    Err(_) => return (Vec::new(), Vec::new()),
+                }
+            };
+            if let Some(stack) = self.cd_stacks.as_ref().and_then(|_| self.cd_stack(dir)) {
+                names.extend(stack.files.iter().map(|(n, _)| n.clone()));
+            }
+            let images = names
+                .iter()
+                .filter(|n| crate::disc_view::is_image(n) && self.filter_engine.should_show_file(&backend_dir, n))
+                .map(|n| {
+                    let real = self.real_rel_path(&dir.join(n)).into_owned();
+                    let source_dir = self.raw_source_path(real.parent().unwrap_or(Path::new("/")));
+                    crate::disc_view::Candidate { name: n.clone(), backend: self.raw_backend_path(&real), real, source_dir }
+                })
+                .collect();
+            (images, names)
+        })
     }
 
     /// Is `path` a hidden part folder of a flattened release, or inside one? Such
@@ -597,6 +662,9 @@ impl RarGateFs {
             if let Some(m) = &self.merges {
                 lock(m).remove(dir);
             }
+            if let Some(d) = &self.discs {
+                d.forget(dir);
+            }
         }
     }
 
@@ -659,7 +727,12 @@ impl RarGateFs {
         let child_path = parent_path.join(name);
 
         if self.virtual_file(&child_path).is_some() {
-            warn!("Blocked deletion of a merged multi-CD file: {:?}", child_path);
+            warn!("Blocked deletion of a virtual file (merged multi-CD or DVD title): {:?}", child_path);
+            return Err(Errno::EROFS);
+        }
+
+        if self.is_hidden_disc_image(&child_path) {
+            warn!("Blocked deletion of a DVD image shown as titles: {:?}", child_path);
             return Err(Errno::EROFS);
         }
 
@@ -755,6 +828,7 @@ impl RarGateFs {
     /// writable. Deletion is governed separately by `is_extracted_media` only.
     fn is_write_protected(&self, path: &Path) -> bool {
         self.virtual_file(path).is_some()
+            || self.is_hidden_disc_image(path)
             || self.in_hidden_part_dir(path)
             || self.is_extracted_media(path)
             || self.is_listed_in_sfv(path)
@@ -989,6 +1063,18 @@ impl Filesystem for RarGateFs {
             if let Some(stack) = self.cd_stack(&path) {
                 all_entries.retain(|(n, _, _)| !stack.is_part_dir(n));
                 for (virtual_name, _) in &stack.files {
+                    if !all_entries.iter().any(|(n, _, _)| n == virtual_name) {
+                        all_entries.push((virtual_name.clone(), false, false));
+                    }
+                }
+            }
+        }
+
+        // DVD images: list their titles and subtitles instead.
+        if self.discs.is_some() && all_entries.iter().any(|(n, d, _)| !d && crate::disc_view::is_image(n)) {
+            if let Some(folder) = self.disc_folder(&path) {
+                all_entries.retain(|(n, _, _)| !folder.hides(n));
+                for (virtual_name, _) in &folder.files {
                     if !all_entries.iter().any(|(n, _, _)| n == virtual_name) {
                         all_entries.push((virtual_name.clone(), false, false));
                     }

@@ -61,6 +61,22 @@ filters:
   #                 subtitles merged to match; other releases fall back to parts
   flatten_multi_cd: false
 
+  # DVD-Video disc images (.iso/.img), which media servers can't play. Nothing on disk
+  # changes; the image is read on the fly.
+  #   false / off   show them as they are (default)
+  #   true / dvd    show <image>.vob (the main title, subtitles switchable in the
+  #                 player) and <image>-extraNN-featurette.vob (other titles over a
+  #                 minute)
+  # Each disc is read once in the background (about a minute) to find its subtitles;
+  # the result is saved in disc_images_cache (default /var/cache/rargate/dvd, RAM on
+  # unRAID, so put it on a disk to avoid a rescan after every reboot).
+  disc_images: false
+  # disc_images_cache: /mnt/cache/appdata/rargate/dvd
+  # Subtitles: embedded (default) leaves them in the .vob, without language names;
+  # external gives <image>.<lang>.idx/.sub per stream, named by language, but Emby
+  # burns those in from the start of the track after a seek or resume (wrong lines).
+  # disc_subtitles: embedded
+
 # ===================
 # SFV VALIDATION (hot-reloadable via SIGHUP)
 # ===================
