@@ -97,6 +97,41 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// FNV-1a: a hash that stays the same across builds, for cache file names.
+/// Make the scan cache writable by its owner only: the folder 0755, its files
+/// 0644 (v1.7.0 left them open to everyone). Only rargate writes there.
+fn lock_down(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let set = |p: &Path, mode: u32| {
+        if let Ok(m) = std::fs::symlink_metadata(p) {
+            if !m.file_type().is_symlink() && m.permissions().mode() & 0o7777 != mode {
+                if let Err(e) = std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)) {
+                    warn!("Could not restrict {}: {e}", p.display());
+                }
+            }
+        }
+    };
+    set(dir, 0o755);
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            if e.file_type().is_ok_and(|t| t.is_file()) {
+                set(&e.path(), 0o644);
+            }
+        }
+    }
+}
+
+/// Write a scan file whole (temporary file, then rename), owner-writable only.
+fn save(dir: &Path, file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o755).create(dir)?;
+    let tmp = file.with_extension("tmp");
+    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o644).open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, file)
+}
+
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
 }
@@ -141,6 +176,7 @@ fn files_for(
 
 impl DiscViews {
     pub fn new(cache_dir: PathBuf, external_subs: bool) -> Arc<Self> {
+        lock_down(&cache_dir);
         Arc::new(Self {
             images: Mutex::new(HashMap::new()),
             folders: Mutex::new(HashMap::new()),
@@ -231,7 +267,7 @@ impl DiscViews {
         let saved = std::fs::read(&cache_file)
             .ok()
             .and_then(|b| serde_json::from_slice::<HashMap<String, Scan>>(&b).ok())
-            .filter(|s| titles.iter().all(|t| s.get(&t.key()).is_some_and(|x| x.origin.is_some())));
+            .filter(|s| titles.iter().all(|t| s.get(&t.key()).is_some_and(|x| x.fits(t))));
         if let Some(scans) = saved {
             let files = files_for(&c.name, &c.real, &titles, &scans, self.external_subs);
             info!("Disc image converted: {} ({} titles, {} files)", c.real.display(), titles.len(), files.len());
@@ -254,9 +290,7 @@ impl DiscViews {
             })();
             let state = match scanned {
                 Ok(scans) => {
-                    if let Err(e) = std::fs::create_dir_all(&me.cache_dir)
-                        .and_then(|()| std::fs::write(&cache_file, serde_json::to_vec(&scans).unwrap_or_default()))
-                    {
+                    if let Err(e) = save(&me.cache_dir, &cache_file, &serde_json::to_vec(&scans).unwrap_or_default()) {
                         warn!("Could not save the scan of {}: {e}", real.display());
                     }
                     let files = files_for(&name, &real, &titles, &scans, me.external_subs);
@@ -284,6 +318,25 @@ impl DiscViews {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_is_owner_writable_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let root = std::env::temp_dir().join(format!("rargate-dvd-perm-{}", std::process::id()));
+        let dir = root.join("dvd");
+        let file = dir.join("a.json");
+        save(&dir, &file, b"{}").unwrap();
+        assert_eq!((mode(&dir), mode(&file)), (0o755, 0o644));
+        assert_eq!(std::fs::read(&file).unwrap(), b"{}");
+        assert!(!dir.join("a.tmp").exists());
+        // Left open by v1.7.0: closed again at start.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        lock_down(&dir);
+        assert_eq!((mode(&dir), mode(&file)), (0o755, 0o644));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     /// Convert a real image and write its virtual files out:
     /// `DVD_IMAGE=/path/x.img DVD_OUT=/dir cargo test --release dump_image -- --ignored`

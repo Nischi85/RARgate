@@ -608,6 +608,28 @@ pub fn vob_pieces(title: &Title, scan: &Scan, part: usize) -> Vec<Piece> {
     pieces
 }
 
+impl Scan {
+    /// Whether this scan can belong to `title`: every pack number inside the
+    /// title and in increasing order, every substream byte inside its pack, and
+    /// the timeline start known. A saved scan that fails this is redone rather
+    /// than trusted.
+    pub fn fits(&self, title: &Title) -> bool {
+        let n = title.sectors();
+        fn rising(mut it: impl Iterator<Item = u32>, n: u64) -> bool {
+            let mut last = None;
+            it.all(|i| {
+                let ok = u64::from(i) < n && last.is_none_or(|l| i > l);
+                last = Some(i);
+                ok
+            })
+        }
+        self.origin.is_some()
+            && rising(self.packs.iter().map(|p| p.index), n)
+            && rising(self.jumps.iter().map(|j| j.index), n)
+            && self.packs.iter().all(|p| (14..PACK).contains(&usize::from(p.at)))
+    }
+}
+
 /// Packs to put in front of a title that keeps its subtitles: one empty subtitle
 /// per stream the title uses, timed at its start. Media servers list a file's
 /// streams from a quick look at its beginning; a disc whose first subtitle comes
@@ -983,6 +1005,21 @@ mod tests {
         assert_eq!(&pack[pad_at..pad_at + 4], &[0, 0, 1, 0xBE]);
         assert_eq!(pad_at + 6 + usize::from(u16::from_be_bytes([pack[pad_at + 4], pack[pad_at + 5]])), PACK);
         assert!(subtitle_announcements(&Scan { origin: None, ..scan }).is_empty());
+    }
+
+    #[test]
+    fn a_scan_fits_only_its_own_title() {
+        let title = Title { vts: 1, pgc: 1, duration_ms: 0, cells: vec![(100, 109)], subs: Vec::new(), palette: [0; 16], height: 576 };
+        let p = |index, at| SubPack { index, id: 0x20, at, ms: None };
+        let good = Scan { packs: vec![p(2, 23), p(5, 23)], jumps: vec![Jump { index: 9, shift: 1 }], origin: Some(0) };
+        assert!(good.fits(&title));
+        assert!(!Scan { origin: None, ..good.clone() }.fits(&title), "no timeline start");
+        assert!(!Scan { packs: vec![p(5, 23), p(2, 23)], ..good.clone() }.fits(&title), "out of order");
+        assert!(!Scan { packs: vec![p(5, 23), p(5, 23)], ..good.clone() }.fits(&title), "repeated");
+        assert!(!Scan { packs: vec![p(10, 23)], ..good.clone() }.fits(&title), "past the title");
+        assert!(!Scan { packs: vec![p(2, 2048)], ..good.clone() }.fits(&title), "byte outside the pack");
+        assert!(!Scan { jumps: vec![Jump { index: 10, shift: 1 }], ..good.clone() }.fits(&title), "jump past the title");
+        assert!(!Scan { jumps: vec![Jump { index: 4, shift: 1 }, Jump { index: 3, shift: 1 }], ..good }.fits(&title));
     }
 
     #[test]

@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.7.2
+
+- The DVD scan cache (`disc_images_cache`) is now writable by its owner only:
+  the folder 0755 and its files 0644, fixed at start for a cache v1.7.0/v1.7.1
+  left open to everyone. Files are written whole (temporary file, then rename).
+- A saved scan is checked against its title before use (pack numbers inside the
+  title and in order, substream byte inside its pack); one that doesn't fit is
+  rescanned instead of trusted, so a damaged or tampered cache file can't make
+  rargate read the image wrongly or crash.
+
 ## v1.7.1
 
 - `disc_images: dvd` with embedded subtitles: each title's `.vob` now opens with one
